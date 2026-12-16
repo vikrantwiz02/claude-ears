@@ -1596,6 +1596,21 @@ async def test_stop_while_paused_closes_the_marker(session, tmp_path):
     assert re.fullmatch(r"— paused 00:00:00–00:00:0\d —", mark.text)
 
 
+async def test_daemon_says_it_supports_pause_once_its_handler_is_in(session, tmp_path):
+    state.update(lambda s: setattr(s, "features", []) or s)
+    mic = _wav(tmp_path / "mic.wav", [0.5])
+    stop = asyncio.Event()
+    make = Maker(whisper_local=_local())
+    old = signal.getsignal(signal.SIGUSR1)
+    task = asyncio.create_task(_run(session, _capture("--hold", mic), make, stop_event=stop))
+    try:
+        await _until(lambda: "pause" in (state.read().features or []))
+    finally:
+        stop.set()
+    assert await task == 0
+    assert signal.getsignal(signal.SIGUSR1) == old  # put back as it was
+
+
 async def test_sigusr1_rereads_the_pause_switch(session, tmp_path):
     mic = _wav(tmp_path / "mic.wav", [0.5])
     stop = asyncio.Event()

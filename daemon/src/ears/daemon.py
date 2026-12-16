@@ -204,7 +204,7 @@ class _Daemon:
         self.tasks: list[asyncio.Task] = []
         self.closed: list[LiveProvider] = []  # engines already closed (by identity)
         self.t0 = 0.0
-        self._signals: list[int] = []
+        self._signals: list[tuple[int, object]] = []
         self._caplog = None
         self._loghandler: logging.Handler | None = None
         self._store_failed = False
@@ -269,10 +269,13 @@ class _Daemon:
         for sig, handler in ((signal.SIGTERM, self.stop.set), (signal.SIGINT, self.stop.set),
                              (signal.SIGUSR1, self._reload)):
             try:
+                before = signal.getsignal(sig)
                 loop.add_signal_handler(sig, handler)
-                self._signals.append(sig)
+                self._signals.append((sig, before))
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
+        if any(sig == signal.SIGUSR1 for sig, _ in self._signals):
+            self._announce("pause")
         self._reload()
         log.info("recording %s mode=%s local_only=%s", self.session, self.mode, self.local_only)
 
@@ -320,8 +323,12 @@ class _Daemon:
             except Exception:
                 log.exception("shutdown step %s failed", step.__name__)
         loop = asyncio.get_running_loop()
-        for sig in self._signals:
+        for sig, before in self._signals:
             loop.remove_signal_handler(sig)
+            try:  # back as it was (SIG_IGN for SIGUSR1 in a real daemon), not the default
+                signal.signal(sig, before if before is not None else signal.SIG_DFL)
+            except (ValueError, OSError, TypeError):
+                pass
         if self._caplog is not None:
             self._caplog.close()
         log.info("stopped%s", f": {self.error}" if self.error else "")
@@ -591,6 +598,24 @@ class _Daemon:
             s.q.put_nowait(("audio",))
 
     # --- pause -----------------------------------------------------------------
+
+    def _announce(self, feature: str) -> None:
+        """Note in state.json (this recording's only) that the daemon can now do this."""
+        me = self.session.resolve()
+
+        def add(s: state.State):
+            try:
+                if Path(s.session).resolve() != me:
+                    return None
+            except OSError:
+                return None
+            s.features = sorted(set(s.features or []) | {feature})
+            return s
+
+        try:
+            state.update(add)
+        except Exception:
+            log.exception("could not note the %s feature", feature)
 
     def _reload(self) -> None:
         """Apply the pause switch from state.json (this recording's only) and pick up a

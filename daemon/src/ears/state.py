@@ -28,6 +28,9 @@ class State:
     live: bool = True  # live answers for this recording (/listen live on|off)
     paused: bool = False  # /listen pause: the daemon drops audio until resumed
     paused_at: float | None = None
+    # what the recording daemon can do: None = started by an older ears (no SIGUSR1
+    # handler: the signal would end it); [] = starting; "pause" once its handler is in
+    features: list[str] | None = None
 
 
 def _is_num(v) -> bool:
@@ -69,6 +72,9 @@ def read() -> State | None:
             d.pop("paused")
         if d.get("paused_at") is not None and not _is_num(d.get("paused_at")):
             d.pop("paused_at")
+        f = d.get("features")
+        if f is not None and not (isinstance(f, list) and all(isinstance(x, str) for x in f)):
+            d.pop("features")
         names = {f.name for f in fields(State)}
         return State(**{k: v for k, v in d.items() if k in names})
     except Exception:

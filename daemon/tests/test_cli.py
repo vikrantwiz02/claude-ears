@@ -984,7 +984,7 @@ def test_status_without_cloud_audio_has_no_sent_line(ears_home, root):
 
 
 def test_pause_and_resume_switch_state_and_poke_the_daemon(ears_home, root):
-    write_state(ears_home / "sessions" / "a")
+    write_state(ears_home / "sessions" / "a", features=["pause"])
     sent = []
     deps = make_deps(root, kill=lambda pid, sig: sent.append((pid, sig)))
     assert cli.main(["pause"], deps) == 0
@@ -1013,6 +1013,55 @@ def test_pause_when_not_recording(ears_home, root):
     deps = make_deps(root)
     assert cli.main(["resume"], deps) == 1
     assert state.read().paused is False
+
+
+def test_pause_refused_for_a_recording_started_by_an_older_ears(ears_home, root):
+    # review I6: an older daemon has no SIGUSR1 handler, and the signal would end it
+    write_state(ears_home / "sessions" / "a")  # no features: written by an older ears
+    sent = []
+    deps = make_deps(root, kill=lambda pid, sig: sent.append((pid, sig)))
+    assert cli.main(["pause"], deps) == 1
+    assert deps.lines == [cli.OLD_DAEMON]
+    assert cli.OLD_DAEMON == ("This recording was started by an older ears; stop and start it "
+                              "again to use pause.")
+    assert sent == [] and state.read().paused is False
+
+
+def test_pause_while_the_daemon_is_starting_is_applied_without_a_signal(ears_home, root):
+    write_state(ears_home / "sessions" / "a", features=[])  # handler not installed yet
+    sent = []
+    deps = make_deps(root, kill=lambda pid, sig: sent.append((pid, sig)))
+    assert cli.main(["pause"], deps) == 0
+    assert state.read().paused is True and sent == []  # the daemon reads it when ready
+
+
+def test_start_writes_an_empty_feature_list(ready, root):
+    deps = make_deps(root)
+    assert cli.main(["start"], deps) == 0
+    assert state.read().features == []
+
+
+def test_daemon_ignores_sigusr1_before_anything_else(ready, root, monkeypatch):
+    seen = {}
+
+    def spy(*a, **k):
+        seen["usr1"] = signal.getsignal(signal.SIGUSR1)
+        raise RuntimeError("stop here")
+
+    old = signal.getsignal(signal.SIGUSR1)
+    monkeypatch.setattr(cli, "build_wiring", spy)
+
+    class Args:
+        session = str(ready / "sessions" / "a")
+        mode = "both"
+        local = True
+
+    try:
+        with pytest.raises(RuntimeError):
+            cli.cmd_daemon(Args, make_deps(root))
+    finally:
+        signal.signal(signal.SIGUSR1, old)
+    assert seen["usr1"] == signal.SIG_IGN
 
 
 def test_status_shows_paused(ears_home, root):

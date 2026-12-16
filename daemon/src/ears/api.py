@@ -958,7 +958,7 @@ class Api:
     def _pause(self, on: bool) -> dict:
         rc, out = self._run_cli(cli.cmd_pause if on else cli.cmd_resume)
         if rc != 0:
-            raise ApiError(409, "No recording is running.")
+            raise ApiError(409, cli.OLD_DAEMON if out == [cli.OLD_DAEMON] else "No recording is running.")
         return {}
 
     def r_live(self, b: dict) -> dict:
@@ -1037,7 +1037,7 @@ class Api:
             if new.live_answers != old.live_answers and (new.live_answers == "off") != (not s.live):
                 on = new.live_answers != "off"
                 state.update(lambda st: setattr(st, "live", on) or st)
-            if (new.names != old.names) and cli._is_ours(s, self.deps):
+            if (new.names != old.names) and cli.can_signal(s, self.deps):
                 try:
                     self.deps.kill(s.pid, signal.SIGUSR1)  # the daemon rereads the names now
                 except (ProcessLookupError, PermissionError):

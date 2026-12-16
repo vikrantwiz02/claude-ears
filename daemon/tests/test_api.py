@@ -38,7 +38,8 @@ class FakeRunner:
 def sess(ears_home):
     s = ears_home / "sessions" / "2026-12-16-1630"
     s.mkdir(parents=True)
-    state.write(state.State(pid=os.getpid(), session=str(s), started_at=time.time() - 60))
+    state.write(state.State(pid=os.getpid(), session=str(s), started_at=time.time() - 60,
+                            features=["pause"]))
     return s
 
 
@@ -527,6 +528,14 @@ def test_settings_partial_update_validated_and_saved(srv, sess, ears_home, tmp_p
                 {"answer_length": "detailed", "effort": "max"}):
         assert srv.post("/settings", bad).status_code == 400, bad
     assert config.load() == before
+
+
+def test_names_change_never_signals_an_older_daemon(srv, sess):
+    state.update(lambda st: setattr(st, "features", None) or st)
+    assert srv.post("/settings", {"names": ["Qin"]}).status_code == 200
+    assert srv.kills == []
+    r = srv.post("/pause")
+    assert r.status_code == 409 and "older ears" in r.json()["error"]
 
 
 def test_settings_live_answers_off_switches_the_running_recording(srv, sess):

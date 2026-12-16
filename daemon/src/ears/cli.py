@@ -175,7 +175,7 @@ def cmd_start(args, deps: Deps) -> int:
         log.close()
     state.write(state.State(pid=proc.pid, session=str(session), started_at=now,
                             mode=args.mode, local_only=local, owner=owner,
-                            live=cfg.live_answers != "off"))
+                            live=cfg.live_answers != "off", features=[]))
 
     error = _watch_start(proc, session, deps, SOURCES[args.mode].split(","))
     if error:
@@ -433,11 +433,23 @@ def cmd_live(args, deps: Deps) -> int:
 # --- pause / resume ------------------------------------------------------------
 
 
+OLD_DAEMON = "This recording was started by an older ears; stop and start it again to use pause."
+
+
+def can_signal(s: state.State, deps: Deps) -> bool:
+    """SIGUSR1 is safe: the daemon is ours and has its handler installed (the default
+    action of SIGUSR1 ends a process)."""
+    return "pause" in (s.features or []) and _is_ours(s, deps)
+
+
 def _set_pause(on: bool, deps: Deps) -> int:
     out = deps.out
     s = state.read()
     if not _live(s, deps):
         out("Not recording.")
+        return 1
+    if s.features is None:
+        out(OLD_DAEMON)
         return 1
     if s.paused == on:
         out("Already paused. Resume with /listen resume." if on else "Not paused.")
@@ -449,7 +461,7 @@ def _set_pause(on: bool, deps: Deps) -> int:
         return st
 
     state.update(flip)
-    if _is_ours(s, deps):  # the daemon also polls state.json, so this is only faster
+    if can_signal(s, deps):  # the daemon also polls state.json, so this is only faster
         try:
             deps.kill(s.pid, signal.SIGUSR1)
         except (ProcessLookupError, PermissionError):
@@ -556,6 +568,9 @@ def build_wiring(cfg: config.Config, local_only: bool, get_key: Callable[[str], 
 
 
 def cmd_daemon(args, deps: Deps, run: Callable | None = None, get_key=keys.get) -> int:
+    # first of all: SIGUSR1 (pause, names) must not end the recording before the
+    # daemon's own handler is installed
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
     from ears import credit, daemon
 
     run = run or daemon.run

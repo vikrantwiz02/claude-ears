@@ -14,10 +14,11 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from ears import daemon, events, romanize, state
+from ears import daemon, events, romanize, state, vad
 from ears.credit import Ledger
 from ears.providers import whisper_local
 from ears.providers.base import Final, ProviderError
+from ears.providers.elevenlabs import TimeMap
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FAKE = Path(__file__).parent / "fake_capture.py"
@@ -93,6 +94,7 @@ class FakeProvider:
         self.dead = None
         self.started = False
         self.closed = False
+        self.tmap = TimeMap()
 
     async def start(self, lang_hints):
         if self.start_error is not None:
@@ -104,6 +106,7 @@ class FakeProvider:
             raise ProviderError(str(self.dead), kind=self.dead.kind)
         if self.t0 is None:
             self.t0 = self.first_t = t
+        self.tmap.add(t, len(pcm))  # audio with gaps (speech only): times via runs
         self.sends.append((t, len(pcm)))
         self.received += len(pcm)
         self.buf += pcm
@@ -140,7 +143,7 @@ class FakeProvider:
         if self.dead is not None or (b - a) < RATE // 10:
             return
         self.segments += 1
-        start, end = self.t0 + a / RATE, self.t0 + b / RATE
+        start, end = self.tmap.to_session(a / RATE), self.tmap.to_session(b / RATE, end=True)
         if not self.script:
             return
         item = self.script.pop(0)
@@ -271,6 +274,29 @@ def fast(monkeypatch):
     monkeypatch.setattr(daemon, "ROMANIZE_EVERY", 0.1)
     monkeypatch.setattr(daemon, "RESTART_BACKOFF", (0.01, 0.01, 0.01))
     monkeypatch.setattr(daemon, "_new_segmenter", EnergySegmenter)
+    monkeypatch.setattr(daemon, "_new_gate", _no_gate)  # tests that gate install one
+
+
+def _no_gate():
+    raise RuntimeError("no speech detector in this test")
+
+
+def _energy_prob(window) -> float:
+    return 1.0 if float(np.sqrt((window ** 2).mean())) > 300 / 32768 else 0.0
+
+
+@pytest.fixture
+def gates(monkeypatch):
+    """Model-free speech gates (loud = speech); the list collects them per source."""
+    made = []
+
+    def make():
+        g = vad.SpeechGate(prob=_energy_prob)
+        made.append(g)
+        return g
+
+    monkeypatch.setattr(daemon, "_new_gate", make)
+    return made
 
 
 @pytest.fixture(autouse=True)
@@ -1139,3 +1165,289 @@ async def test_finals_get_ascii_punctuation_and_evidence_based_lang(session, tmp
         ("en", "OK."),
         ("hi", "kya hum isko kal tak finish kar sakte hain"),
     ]
+
+
+# --- speech-only cloud audio (0.2.1) -------------------------------------------
+
+
+def _spans(sends):
+    """Merge (t, nbytes) sends into contiguous session spans."""
+    out = []
+    for t, n in sends:
+        e = t + n / 2 / RATE
+        if out and abs(out[-1][1] - t) < 1e-6:
+            out[-1][1] = e
+        else:
+            out.append([t, e])
+    return out
+
+
+def _within(spans, intervals, tol=1e-6):
+    return all(any(a >= x - tol and b <= y + tol for x, y in intervals) for a, b in spans)
+
+
+def _covers(spans, intervals, tol=1e-6):
+    return all(any(a <= x + tol and b >= y - tol for a, b in spans) for x, y in intervals)
+
+
+def _cloud(*script, **kw):
+    return lambda: FakeProvider("elevenlabs", script, **kw)
+
+
+async def test_cloud_gets_only_speech_with_session_times(session, tmp_path, gates):
+    en_s = sf.info(str(FIXTURES / "en.wav")).duration
+    mic = _wav(tmp_path / "mic.wav", [6.0, "en", 9.0, "ja", 1.0, "en", 7.0])
+    make = Maker(elevenlabs=_cloud(("one", "en"), ("two", "ja"), ("three", "en")),
+                 whisper_local=_local())
+    ledger = Ledger(path=session.parent / "usage.json", minutes={})
+    rc = await _run(session, _capture(mic), make, has_key=lambda n: n == "elevenlabs",
+                    ledger=ledger)
+    assert rc == 0
+    lines = events.latest(session)
+    assert [(l.text, l.provider) for l in lines] == [
+        ("one", "elevenlabs"), ("two", "elevenlabs"), ("three", "elevenlabs")]
+    # session times, not times in the audio the cloud got
+    ja_at = 6.0 + en_s + 9.0
+    assert lines[0].start == pytest.approx(6.0, abs=0.05)
+    assert lines[1].start == pytest.approx(ja_at, abs=0.05)
+    assert lines[2].start > ja_at + 3.0
+    assert not [r for r in _rows(session) if r["status"] == "pending"]
+    cloud, = make.of("elevenlabs")
+    gate, = gates
+    spans = _spans(cloud.sends)
+    assert len(spans) == 2  # "two" and "three" are 1 s apart: one run
+    assert _within(spans, gate.intervals) and _covers(spans, gate.intervals)
+    sent = sum(n for _, n in cloud.sends) / 2 / RATE
+    total = sf.info(str(session / "audio-mic.flac")).duration
+    assert sent < 0.65 * total
+    assert ledger.used_minutes("elevenlabs") * 60 == pytest.approx(sent, abs=0.01)
+    status = json.loads((session / "status.json").read_text())["sources"]["mic"]
+    assert status["cloud_s"] == pytest.approx(sent, abs=0.1)
+    assert status["audio_s"] == pytest.approx(total, abs=0.1)
+    assert status["speech_only"] is True
+
+
+async def test_speech_only_off_sends_everything(session, tmp_path, gates, ears_home):
+    (ears_home / "config.toml").write_text("cloud_speech_only = false\n")
+    mic = _wav(tmp_path / "mic.wav", [3.0, "en", 4.0])
+    make = Maker(elevenlabs=_cloud(("one", "en")), whisper_local=_local())
+    rc = await _run(session, _capture(mic), make, has_key=lambda n: n == "elevenlabs",
+                    ledger=Ledger(path=session.parent / "usage.json", minutes={}))
+    assert rc == 0
+    cloud, = make.of("elevenlabs")
+    assert _contiguous(cloud.sends) and cloud.first_t == 0.0
+    assert sum(n for _, n in cloud.sends) == sf.info(str(session / "audio-mic.flac")).frames * 2
+    assert gates == []
+    status = json.loads((session / "status.json").read_text())["sources"]["mic"]
+    assert status["speech_only"] is False
+
+
+async def test_no_speech_detector_sends_everything_and_says_so_once(session, tmp_path):
+    mic = _wav(tmp_path / "mic.wav", [3.0, "en", 4.0])
+    sysw = _wav(tmp_path / "sys.wav", [2.0, "en", 2.0])
+    make = Maker(elevenlabs=_cloud(("one", "en")), whisper_local=_local())
+    rc = await _run(session, _capture(mic, sysw), make, has_key=lambda n: n == "elevenlabs",
+                    ledger=Ledger(path=session.parent / "usage.json", minutes={}))
+    assert rc == 0
+    for cloud in make.of("elevenlabs"):
+        assert _contiguous(cloud.sends) and cloud.first_t == 0.0
+    assert sum(n for c in make.of("elevenlabs") for _, n in c.sends) == (
+        sf.info(str(session / "audio-mic.flac")).frames
+        + sf.info(str(session / "audio-system.flac")).frames) * 2
+    log = (session / "daemon.log").read_text()
+    assert log.count("speech detector unavailable") == 1
+
+
+async def test_local_engine_gets_all_audio_even_when_gated(session, tmp_path, gates):
+    mic = _wav(tmp_path / "mic.wav", [3.0, "en", 4.0])
+    make = Maker(whisper_local=_local((EN, "en")))
+    rc = await _run(session, _capture(mic), make)
+    assert rc == 0
+    local, = make.of("whisper_local")
+    assert _contiguous(local.sends) and local.first_t == 0.0
+    assert sum(n for _, n in local.sends) == sf.info(str(session / "audio-mic.flac")).frames * 2
+
+
+async def test_cloud_back_after_local_gets_only_gated_audio(session, tmp_path, gates):
+    """cloud fails -> local (all audio) -> cloud again: the replay to the new cloud
+    engine skips gated-off audio, nothing is sent twice to one engine, and every
+    span the gate passed reaches a cloud engine or the local one."""
+    now = [0.0]
+    mic = _wav(tmp_path / "mic.wav", ["en", 5.0, "ja", 6.0, "en", 4.0])
+    clouds = iter([
+        FakeProvider("elevenlabs", fail_mid=1.0),
+        FakeProvider("elevenlabs", [("second", "ja"), ("third", "en")]),
+    ])
+
+    class Local(FakeProvider):
+        def _emit(self, a, b):
+            now[0] += 120  # the cloud's 60 s block has passed by this final
+            super()._emit(a, b)
+
+    make = Maker(elevenlabs=lambda: next(clouds),
+                 whisper_local=lambda: Local("whisper_local", [("first", "en")]))
+    rc = await _run(session, _capture(mic), make, has_key=lambda n: n == "elevenlabs",
+                    ledger=Ledger(path=session.parent / "usage.json", minutes={}),
+                    clock=lambda: time.monotonic() + now[0])
+    assert rc == 0
+    texts = [l.text for l in events.latest(session)]
+    assert texts[0] == "first" and "third" in texts
+    gate, = gates
+    c1, c2 = make.of("elevenlabs")
+    for c in (c1, c2):
+        spans = _spans(c.sends)
+        assert _within(spans, gate.intervals)
+        flat = sorted(spans)
+        assert all(a[1] <= b[0] + 1e-6 for a, b in zip(flat, flat[1:]))  # nothing twice
+    assert c2.started and c2.sends
+    third = next(l for l in events.latest(session) if l.text == "third")
+    en_s = sf.info(str(FIXTURES / "en.wav")).duration
+    ja_s = sf.info(str(FIXTURES / "ja.wav")).duration
+    assert third.start == pytest.approx(en_s + 5.0 + ja_s + 6.0, abs=0.05)
+
+
+async def test_gated_silence_is_not_a_gap(session, tmp_path, gates):
+    """Long silences with the cloud engine held write no pending lines, at stop
+    either."""
+    mic = _wav(tmp_path / "mic.wav", [20.0, "en", 25.0])
+    make = Maker(elevenlabs=_cloud(("one", "en")), whisper_local=_local())
+    whisper = FakeWhisper()
+    rc = await _run(session, _capture(mic), make, has_key=lambda n: n == "elevenlabs",
+                    ledger=Ledger(path=session.parent / "usage.json", minutes={}),
+                    whisper=whisper)
+    assert rc == 0
+    assert [(l.text, l.status) for l in events.latest(session)] == [("one", "live")]
+    assert whisper.calls == []
+
+
+async def test_no_engine_gap_starts_at_unsent_speech(session, tmp_path, gates):
+    """When the cloud engine is lost after a long gated silence, the pending line
+    starts where unsent speech starts, not at the last final."""
+    mic = _wav(tmp_path / "mic.wav", ["en", 20.0, "ja", 1.0])
+    make = Maker(
+        elevenlabs=_cloud(("one", "en"), fail_mid=1.0, fail_from=1),
+        whisper_local=_local(start_error=ProviderError("no model", kind="quota")),
+    )
+    rc = await _run(session, _capture(mic), make, has_key=lambda n: n == "elevenlabs",
+                    ledger=Ledger(path=session.parent / "usage.json", minutes={}))
+    assert rc == 0
+    pend = [l for l in events.latest(session) if l.status == "pending"]
+    en_s = sf.info(str(FIXTURES / "en.wav")).duration
+    gate, = gates
+    assert pend and _within([(l.start, l.end) for l in pend], gate.intervals)
+    onset = en_s + 20.0  # the pre-roll is decided per 32 ms window
+    assert any(onset - vad.PREROLL_S - 0.01 <= l.start <= onset - vad.PREROLL_S + 0.1
+               for l in pend)
+    assert sum(l.end - l.start for l in pend) < 10.0  # the 20 s silence is not pending
+
+
+async def test_real_client_with_gate_keeps_session_times_across_idle_reconnects(
+        session, tmp_path, gates, monkeypatch):
+    """Daemon + gate + the real ElevenLabs client against a local server that times
+    words by the audio each connection received and hangs up idle connections.
+    The capture pauses (wall clock) during silences so the server's idle timeout
+    fires; every line must still land at its session time."""
+    import base64
+
+    import websockets
+
+    from ears.providers import elevenlabs as el
+
+    monkeypatch.setattr(el, "IDLE_CLOSE_S", 0.2)
+    connections = []
+
+    async def handler(ws):
+        connections.append(0)
+        got = bytearray()
+        start = None  # sample where the current voiced run started
+        quiet = 0
+        sent_upto = 0
+
+        async def commit(a, b, n):
+            msg = {"message_type": "committed_transcript_with_timestamps", "language_code": "en",
+                   "text": f"utterance at {a / RATE:.2f}",
+                   "words": [{"text": "w", "start": a / RATE, "end": b / RATE, "type": "word"}]}
+            await ws.send(json.dumps(msg))
+
+        while True:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), 0.3)
+            except (TimeoutError, asyncio.TimeoutError):
+                await ws.close(code=1000)  # idle timeout
+                return
+            except websockets.ConnectionClosed:
+                return
+            m = json.loads(raw)
+            got += base64.b64decode(m["audio_base_64"])
+            connections[-1] = len(got)
+            x = np.frombuffer(bytes(got[sent_upto * 2:len(got) // 640 * 640]), "<i2")
+            for i in range(0, len(x) // 320 * 320, 320):
+                n = sent_upto + i
+                loud = np.sqrt((x[i:i + 320].astype(float) ** 2).mean()) > 300
+                if loud:
+                    start = n if start is None else start
+                    quiet = 0
+                    last = n + 320
+                elif start is not None:
+                    quiet += 1
+                    if quiet >= 20:
+                        await commit(start, last, n)
+                        start = None
+            sent_upto += len(x) // 320 * 320
+            if m.get("commit"):
+                if start is not None:
+                    await commit(start, last, 0)
+                else:  # nothing open: an empty segment answers the commit
+                    await ws.send(json.dumps({"message_type": "committed_transcript_with_timestamps",
+                                              "text": "", "words": []}))
+                await ws.close()
+                return
+
+    server = await websockets.serve(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    url = f"ws://127.0.0.1:{port}/v1/speech-to-text/realtime"
+
+    en_s = sf.info(str(FIXTURES / "en.wav")).duration
+    ja_s = sf.info(str(FIXTURES / "ja.wav")).duration
+    parts = [1.0, "en", 8.0, "pause", "ja", 9.0, "pause", "en", 3.0]
+    onsets = [1.0, 1.0 + en_s + 8.0, 1.0 + en_s + 8.0 + ja_s + 9.0]
+    script = (
+        "import struct, sys, time\n"
+        "import numpy as np, soundfile as sf\n"
+        f"parts = {parts!r}\n"
+        f"fx = {str(FIXTURES)!r}\n"
+        "out = sys.stdout.buffer\n"
+        "for p in parts:\n"
+        "    if p == 'pause':\n"
+        "        out.flush(); time.sleep(1.0); continue\n"
+        "    a = (np.zeros(int(p * 16000), 'int16') if isinstance(p, float)\n"
+        "         else sf.read(f'{fx}/{p}.wav', dtype='int16')[0])\n"
+        "    b = a.tobytes()\n"
+        "    for i in range(0, len(b), 640):\n"
+        "        c = b[i:i + 640]\n"
+        "        out.write(bytes([0]) + struct.pack('<I', len(c)) + c)\n"
+        "out.flush()\n"
+        "sys.stdin.buffer.read()\n"
+    )
+    cmd = [sys.executable, "-c", script]
+    make = Maker(elevenlabs=lambda: el.ElevenLabsLive("sk-test", url=url),
+                 whisper_local=_local())
+    try:
+        rc = await _run_until(session, cmd, make,
+                              lambda: len(events.latest(session)) >= 3,
+                              has_key=lambda n: n == "elevenlabs",
+                              ledger=Ledger(path=session.parent / "usage.json", minutes={}),
+                              timeout=30)
+    finally:
+        server.close()
+        await server.wait_closed()
+    assert rc == 0
+    lines = events.latest(session)
+    assert [l.provider for l in lines] == ["elevenlabs"] * 3
+    for line, onset in zip(lines, onsets):
+        assert line.start == pytest.approx(onset, abs=0.05), (line.start, onset)
+    assert len(connections) >= 3  # reconnected after each idle close
+    assert "failed" not in (session / "daemon.log").read_text()
+    gate, = gates
+    total = sf.info(str(session / "audio-mic.flac")).duration
+    assert sum(connections) / 2 / RATE < 0.7 * total

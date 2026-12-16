@@ -930,3 +930,32 @@ def test_docs_say_to_run_listen_in_an_ordinary_window():
     assert "ordinary Claude Code window" in readme
     assert "ordinary Claude Code window" in (root / "skills" / "listen" / "SKILL.md").read_text()
     assert "ordinary Claude Code window" in (root / "commands" / "listen.md").read_text()
+
+
+def test_status_shows_cloud_audio_sent_this_session(ears_home, root):
+    sess = ears_home / "sessions" / "a"
+    write_state(sess)
+    (sess / "status.json").write_text(json.dumps({"sources": {
+        "mic": {"engine": "elevenlabs", "audio_s": 720.4, "cloud_s": 42.2, "speech_only": True},
+        "system": {"engine": "elevenlabs", "audio_s": 720.0, "cloud_s": 720.0,
+                   "speech_only": False}}}))
+    deps = make_deps(root)
+    assert cli.main(["status"], deps) == 0
+    assert deps.lines == [
+        "● REC 00:42:10 · mic: elevenlabs · meeting: elevenlabs",
+        NOT_CONNECTED,
+        "sent to the cloud this session: mic 0:42 of 12:00 (speech only) · "
+        "meeting 12:00 of 12:00 (all audio)",
+        CREDIT0,
+    ]
+
+
+def test_status_without_cloud_audio_has_no_sent_line(ears_home, root):
+    sess = ears_home / "sessions" / "a"
+    write_state(sess)
+    (sess / "status.json").write_text(json.dumps({"sources": {
+        "mic": {"engine": "whisper_local", "audio_s": 60.0, "cloud_s": 0.0, "speech_only": True},
+        "system": {"engine": "whisper_local"}}}))
+    deps = make_deps(root)
+    cli.main(["status"], deps)
+    assert not any("sent to the cloud" in l for l in deps.lines)

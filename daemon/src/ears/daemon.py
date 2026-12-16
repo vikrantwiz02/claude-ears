@@ -41,6 +41,17 @@ shared server running for the other source and for pending fills. A running
 local engine is never torn down for a cloud retry: the candidate must start
 first, and if it fails the same local instance is adopted back.
 
+Speech only to the cloud (config `cloud_speech_only`, default on): cloud engines
+bill every second of audio sent, silence included, so each source runs a
+SpeechGate (Silero VAD, ears.vad) on its audio and a cloud engine gets only what
+the gate passes: speech with a pre-roll before it and a hangover after it. The
+local engine still gets everything. The gate's `intervals` are the spans a cloud
+engine is meant to get, and they stand in for the audio wherever audio is
+re-sent or marked pending: a replay to a cloud engine sends only those spans,
+pending lines cover only those spans, and gated-off audio is never a gap. The
+engine maps its own audio clock back to session time (the client sends each
+piece with its session time). If the gate cannot load, everything is sent.
+
 Speaker labels: `Others-N` is keyed by (engine instance, provider speaker id),
 because a new cloud session numbers its speakers afresh. So after a failover
 or reconnect the same person can get a new N.
@@ -98,6 +109,26 @@ def _mmss(seconds: float) -> str:
 def _new_segmenter():
     """VAD for gap fills (a function so tests can swap in a model-free one)."""
     return vad.Segmenter()
+
+
+def _new_gate():
+    """Speech gate for audio bound to a cloud engine (swappable in tests)."""
+    return vad.SpeechGate()
+
+
+def _clip(parts: list[tuple[float, bytes]], start: float) -> list[tuple[float, bytes]]:
+    """The audio of `parts` from session time `start` on."""
+    out = []
+    for t, pcm in parts:
+        end = t + len(pcm) / 2 / RATE
+        if end <= start + 1e-9:
+            continue
+        if t < start:
+            cut = min(len(pcm), int(round((start - t) * RATE)) * 2)
+            pcm, t = pcm[cut:], start
+        if pcm:
+            out.append((t, pcm))
+    return out
 
 
 def _as_provider_error(e: BaseException) -> ProviderError:
@@ -172,6 +203,8 @@ class _Daemon:
         self._store_failed = False
         self.dropped: dict[int, Line] = {}  # source -> its "(no audio ...)" line
         self.capture_warning: str | None = None
+        self.speech_only = True  # config cloud_speech_only
+        self.gate_warned = False
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -209,6 +242,7 @@ class _Daemon:
             cfg = config.Config()
         self.names = list(cfg.providers)
         self.hints = list(cfg.languages)
+        self.speech_only = bool(cfg.cloud_speech_only)
         if self.ledger is None:
             try:
                 self.ledger = Ledger()
@@ -705,6 +739,9 @@ class _Daemon:
                 "degraded": s.chain.degraded,
                 "pending": sum(1 for src, _ in self.pending.values() if src == idx)
                 + (1 if s.gap is not None else 0),
+                "audio_s": round(s.fed_t, 1),  # audio received
+                "cloud_s": round(s.cloud_s, 1),  # audio sent to cloud engines (billed)
+                "speech_only": s.gate is not None,
             }
         for idx in self.dropped:
             sources.setdefault(SOURCE_NAMES[idx], {"engine": "off", "degraded": False, "pending": 0})
@@ -780,6 +817,10 @@ class _Source:
         self.gap_written = 0.0  # end last written for the open gap
         self.diarize_off = False  # the service refused speaker labels once
         self.final_from: LiveProvider | None = None  # last engine that gave a final
+        self.gate: vad.SpeechGate | None = None  # None: cloud engines get everything
+        self.gate_tried = False
+        self.cloud_s = 0.0  # seconds of audio sent to cloud engines
+        self.floor = 0.0  # session s: audio before this is in a pending line already
 
     def _make(self, name: str) -> LiveProvider:
         """Build an engine; system audio asks engines that can label speakers to do so
@@ -863,26 +904,67 @@ class _Source:
             return
         pcm = bytes(self.buf)
         self.buf.clear()
+        if not self.gate_tried:
+            await self._start_gate()
+            pcm += bytes(self.buf)  # what came in meanwhile
+            self.buf.clear()
         if not self.engaged:
             self.engaged = True
             await self._engage()
         for off in range(0, len(pcm), SEND_CHUNK):
             await self._feed(pcm[off : off + SEND_CHUNK])
 
+    async def _start_gate(self) -> None:
+        """Load the speech gate once, if a cloud engine may get this source's audio."""
+        self.gate_tried = True
+        d = self.d
+        if not d.speech_only or d.local_only or not any(n != LOCAL for n in d.names):
+            return
+        try:
+            self.gate = await asyncio.to_thread(_new_gate)
+        except Exception as e:
+            if not d.gate_warned:
+                d.gate_warned = True
+                log.warning("speech detector unavailable (%s); sending all audio to cloud "
+                            "engines", e)
+
+    def _charge(self, inst: LiveProvider, nbytes: int) -> None:
+        seconds = nbytes / 2 / RATE
+        self.chain.record(seconds)
+        if inst.name != LOCAL:
+            self.cloud_s += seconds
+
     async def _feed(self, piece: bytes) -> None:
         """Deliver one piece. Whatever happens, `fed` advances (the time base
-        stays right) and a piece no engine took is covered by a pending gap."""
+        stays right) and a piece no engine took is covered by a pending gap.
+
+        With a gate, a cloud engine gets only the parts the gate passes (they may
+        start before this piece: the pre-roll), each with its session time.
+        """
         t = self.fed_t
         end = t + len(piece) / 2 / RATE
         accounted = False
+        parts = None
         try:
+            if self.gate is not None:
+                parts = self.gate.feed(piece, t)
+            retry = False
             for _ in range(START_ATTEMPTS + 1):
                 inst = self.held
                 if inst is None:
                     break
+                if parts is None or inst.name == LOCAL:
+                    todo = [(t, piece)]
+                else:  # after a failover the replay has sent everything before t
+                    todo = _clip(parts, max(t, self.floor) if retry else self.floor)
+                sent = 0
                 try:
-                    await inst.send(piece, t)
+                    for pt, pcm in todo:
+                        await inst.send(pcm, pt)
+                        sent += len(pcm)
                 except Exception as e:
+                    with contextlib.suppress(Exception):
+                        self._charge(inst, sent)  # what went out before the error
                     err = _as_provider_error(e)
                     if inst.name == LOCAL:
                         log.warning("local engine refused audio: %s", err)
@@ -891,23 +973,39 @@ class _Source:
                         accounted = True
                         break
                     await self._fail_over(inst, err)
+                    retry = True
                     continue  # retry this piece on the new engine
                 accounted = True
                 if self.gap is not None:
                     self.close_gap()
-                self.chain.record(len(piece) / 2 / RATE)
+                self._charge(inst, sent)
                 break
         except Exception:
             log.exception("source %s: delivering audio failed", SOURCE_NAMES[self.idx])
         finally:
             try:
                 if not accounted:
-                    self._extend_gap(end, start=t)
+                    if parts is not None:  # no engine: only what the gate passed is pending
+                        self._gap_spans([(pt, pt + len(pcm) / 2 / RATE)
+                                         for pt, pcm in _clip(parts, self.floor)])
+                    else:
+                        self._extend_gap(end, start=t)
             finally:
                 self.fed += len(piece) // 2
 
     async def _send_span(self, inst: LiveProvider, start: float, end: float) -> bool:
-        """Replay [start, end) from the AudioStore to inst. False if inst failed."""
+        """Replay [start, end) from the AudioStore to inst (to a cloud engine, only
+        what the gate passed). False if inst failed."""
+        if self.gate is not None and inst.name != LOCAL:
+            spans = self.gate.passed(start, end)
+        else:
+            spans = [(start, end)]
+        for a, b in spans:
+            if not await self._send_one_span(inst, a, b):
+                return False
+        return True
+
+    async def _send_one_span(self, inst: LiveProvider, start: float, end: float) -> bool:
         try:
             pcm = self.d.store.read_span(self.idx, start, end)
         except Exception as e:  # ValueError, or libsndfile errors from the FLAC
@@ -927,7 +1025,7 @@ class _Source:
                     return True
                 await self._fail_over(inst, err)
                 return False
-            self.chain.record(len(piece) / 2 / RATE)
+            self._charge(inst, len(piece))
             t += len(piece) / 2 / RATE
             await asyncio.sleep(0)
         return True
@@ -1023,7 +1121,10 @@ class _Source:
         self.engine = inst.name if inst is not None else None
         if inst is None:
             if self.fed_t > self.covered:
-                self._extend_gap(self.fed_t)
+                if self.gate is not None:
+                    self._gap_spans(self.gate.passed(max(self.covered, self.floor), self.fed_t))
+                else:
+                    self._extend_gap(self.fed_t)
             self._status()
             return
         log.info("%s engine: %s", SOURCE_NAMES[self.idx], inst.name)
@@ -1106,6 +1207,7 @@ class _Source:
         self.d.append(self.idx, line)
         self.d.add_pending(self.idx, line)
         self.covered = max(self.covered, end)
+        self.floor = max(self.floor, end)
 
     def _extend_gap(self, end: float, start: float | None = None) -> None:
         """Grow the open pending line to `end` (opening it at `start`, default covered)."""
@@ -1122,6 +1224,16 @@ class _Source:
         if self.gap.end - self.gap.start >= GAP_MAX:
             self.close_gap()
 
+    def _gap_spans(self, spans) -> None:
+        """Pending lines for these spans only (in order): audio between them was
+        gated off, which is not missing audio."""
+        for a, b in spans:
+            if b <= a:
+                continue
+            if self.gap is not None and a > self.gap.end + 1e-3:
+                self.close_gap()
+            self._extend_gap(b, start=a)
+
     def _write_gap(self) -> None:
         self.gap.rev += 1
         self.d.append(self.idx, replace(self.gap))
@@ -1134,6 +1246,7 @@ class _Source:
         if self.gap.end > self.gap_written:
             self._write_gap()
         self.d.add_pending(self.idx, self.gap)
+        self.floor = max(self.floor, self.gap.end)
         self.gap = None
 
     # --- stop --------------------------------------------------------------------
@@ -1166,21 +1279,27 @@ class _Source:
         if self.gap is not None:
             self.close_gap()
         await self._mark_tail()
+        log.info("%s: %.0f of %.0f s sent to cloud engines (%s)", SOURCE_NAMES[self.idx],
+                 self.cloud_s, self.fed_t, "speech only" if self.gate is not None else "all audio")
 
     async def _mark_tail(self) -> None:
         """Audio after the last line that the engine flush did not transcribe: a
-        pending line (the stop fill transcribes it) if it holds speech."""
+        pending line (the stop fill transcribes it) if it holds speech. With a
+        gate only the spans it passed can hold speech."""
         start, end = self.covered, self.fed_t
         if end <= start + TAIL_EPS:
             return
-        try:
-            pcm = self.d.store.read_span(self.idx, start, end)
-            speech = bool(await self.d._speech(pcm, start))
-        except Exception as e:
-            log.warning("cannot check the last %.1f s of %s (%s)", end - start,
-                        SOURCE_NAMES[self.idx], e)
-            speech = True
-        if speech:
-            self._pending_line(start, end)
-        else:
-            self.covered = end
+        spans = self.gate.passed(start, end) if self.gate is not None else [(start, end)]
+        for a, b in spans:
+            if b <= a + TAIL_EPS:
+                continue
+            try:
+                pcm = self.d.store.read_span(self.idx, a, b)
+                speech = bool(await self.d._speech(pcm, a))
+            except Exception as e:
+                log.warning("cannot check the last %.1f s of %s (%s)", b - a,
+                            SOURCE_NAMES[self.idx], e)
+                speech = True
+            if speech:
+                self._pending_line(a, b)
+        self.covered = max(self.covered, end)

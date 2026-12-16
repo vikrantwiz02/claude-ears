@@ -304,6 +304,27 @@ def _credit_lines(local: bool, deps: Deps) -> list[str]:
     return lines
 
 
+def _mmss(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def _sent_line(sources: dict, order: list[str]) -> str | None:
+    """How much audio went to cloud engines this session (what the free minutes pay
+    for), per source; None while nothing was sent."""
+    parts = []
+    for src in order:
+        info = sources.get(src)
+        if not isinstance(info, dict):
+            continue
+        cloud, audio = info.get("cloud_s"), info.get("audio_s")
+        if not isinstance(cloud, (int, float)) or not isinstance(audio, (int, float)) or cloud <= 0:
+            continue
+        how = "speech only" if info.get("speech_only") else "all audio"
+        parts.append(f"{SOURCE_LABELS[src]} {_mmss(cloud)} of {_mmss(audio)} ({how})")
+    return "sent to the cloud this session: " + " · ".join(parts) if parts else None
+
+
 def cmd_status(args, deps: Deps) -> int:
     out = deps.out
     s = state.read()
@@ -330,6 +351,9 @@ def cmd_status(args, deps: Deps) -> int:
     err = s.error or status.get("error")
     if err:
         out(str(err))
+    sent = _sent_line(sources, SOURCES.get(s.mode, "mic,system").split(","))
+    if sent:
+        out(sent)
     for line in _credit_lines(s.local_only, deps):
         out(line)
     return 0

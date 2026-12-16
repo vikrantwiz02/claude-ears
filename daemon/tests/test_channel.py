@@ -223,8 +223,10 @@ def test_question_after_attach_sends_one_event_with_context(sess):
     assert "[00:00:05] You (en): We shipped the beta yesterday." in content  # seeded context
     assert "[00:00:12] Others-1 (en): Nice work." in content
     assert content.index("Nice work.") < content.index("When is the GA release?")
-    assert ev["meta"] == {"speaker": "Others-1", "at": "00:00:20", "lang": "en",
-                          "kind": "question", "count": "1", "past_chats": "0"}
+    meta = dict(ev["meta"])
+    assert re.fullmatch(r"[0-9a-f]{16}", meta.pop("eid"))
+    assert meta == {"speaker": "Others-1", "at": "00:00:20", "lang": "en",
+                    "kind": "question", "count": "1", "past_chats": "0"}
 
 
 def test_meta_keys_are_safe_and_values_strings(sess):
@@ -1039,3 +1041,52 @@ def test_batched_duplicates_by_text_attach_once(past, sess, monkeypatch):
     add(sess, "s-2", "Second longer question here, what is it?", start=2.0)
     r.settle()
     assert r.events()[0]["meta"]["past_chats"] == "1"
+
+
+# --- answer capture (0.4): eid per event, event log, <ears-answer> block -------------------
+
+
+def test_every_event_gets_its_own_eid_and_is_logged(sess):
+    from ears import answers
+
+    r = Rig()
+    r.tick()
+    add(sess, "s-1", "What is the capital of Japan?", start=20.0)
+    r.settle()
+    add(sess, "s-2", "And the capital of France?", start=40.0)
+    r.settle(12)
+    assert len(r.events) == 2
+    eids = [e["meta"]["eid"] for e in r.events]
+    assert len(set(eids)) == 2
+    logged = answers.read_events(sess)
+    assert [e["eid"] for e in logged] == eids
+    first = logged[0]
+    assert first["kind"] == "question" and first["speaker"] == "Others-1"
+    assert first["t"] == 20.0 and first["at"] == "00:00:20" and first["lang"] == "en"
+    assert first["questions"] == [{"id": "s-1", "speaker": "Others-1", "t": 20.0,
+                                   "at": "00:00:20", "lang": "en",
+                                   "text": "What is the capital of Japan?"}]
+    assert isinstance(first["ts"], float)
+
+
+def test_event_log_failure_never_blocks_the_event(sess, monkeypatch):
+    from ears import answers
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(answers, "log_event", boom)
+    r = Rig()
+    r.tick()
+    add(sess, "s-1", "What is the capital of Japan?")
+    r.settle()
+    assert len(r.events) == 1
+
+
+def test_instructions_ask_for_the_answer_block():
+    text = channel.INSTRUCTIONS
+    for phrase in ("<ears-answer>", "</ears-answer>", '"eid"', '"say"', '"confidence"',
+                   '"high"', '"medium"', '"unsure"', '"sources"', '"skip": true', "meeting",
+                   "chat", "repo", "github", "brief", "general", "eid attribute",
+                   "one line"):
+        assert phrase in text, phrase

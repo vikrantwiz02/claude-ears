@@ -24,7 +24,7 @@ If the Bash tool is denied (a meeting window started with the ears channel, whic
 
 - First token `stop`, `pause`, `resume`, `status` or `setup`: run `${CLAUDE_PLUGIN_ROOT}/bin/ears <the tokens>`. `pause` stops recording and sending audio until `resume`; the recording itself keeps going.
 - First token `attach`: run `${CLAUDE_PLUGIN_ROOT}/bin/ears attach --session-id=${CLAUDE_SESSION_ID}`.
-- `app` (alone, with no other token): run `${CLAUDE_PLUGIN_ROOT}/app/open.sh` with no arguments. It builds the ears app into `~/Applications/ears.app` if it is missing or older than the plugin (about a minute), then opens it. If it says the Command Line Tools are missing, tell the user to run `xcode-select --install`.
+- `app` (alone, with no other token): run `${CLAUDE_PLUGIN_ROOT}/app/open.sh` with no arguments. If `app` comes with any other token, run NOTHING: print the usage line above and stop. It builds the ears app into `~/Applications/ears.app` if it is missing or older than the plugin (about a minute), then opens it. If it says the Command Line Tools are missing, tell the user to run `xcode-select --install`.
 - First token `live` (alone, or followed by exactly one `on` or `off`): run `${CLAUDE_PLUGIN_ROOT}/bin/ears live <on|off if given>`. It switches live answers (suggested answers to questions asked in the meeting) for the current recording, or shows whether they are on.
 - Otherwise (no arguments, or only `mic`, `meeting`, `both`, `--local`): run `${CLAUDE_PLUGIN_ROOT}/bin/ears start <the tokens> --session-id=${CLAUDE_SESSION_ID}`. With no source, `start` records both mic and meeting audio.
 

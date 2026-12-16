@@ -54,6 +54,8 @@ cat >"$app/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticTermination</key><false/>
     <key>NSHumanReadableCopyright</key><string>MIT License</string>
+    <key>NSMicrophoneUsageDescription</key><string>ears records your microphone into a meeting transcript on this Mac when you press Start.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>ears records the meeting's sound (other people's voices) into the transcript when you press Start.</string>
 </dict>
 </plist>
 PLIST

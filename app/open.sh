@@ -10,7 +10,8 @@ version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$r
 built="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
 
 if [ "${1:-}" = "--rebuild" ] || [ "$built" != "$version" ] || [ ! -x "$app/Contents/MacOS/ears" ]; then
-    if ! command -v swiftc >/dev/null 2>&1; then
+    # /usr/bin/swiftc exists even without the tools (it is a stub), so ask for the real one.
+    if ! xcode-select -p >/dev/null 2>&1 || ! xcrun --find swiftc >/dev/null 2>&1; then
         echo "ears.app needs the Xcode Command Line Tools to build. Install them with: xcode-select --install" >&2
         exit 1
     fi
@@ -21,9 +22,9 @@ if [ "${1:-}" = "--rebuild" ] || [ "$built" != "$version" ] || [ ! -x "$app/Cont
 fi
 
 if pgrep -f "$app/Contents/MacOS/ears" >/dev/null 2>&1; then
-    echo "ears is already running: click the dot in the menu bar, or press ⌥⌘E to show the panel."
+    echo "ears is already running: click ears in the menu bar, or press ⌥⌘E to show the panel."
     exit 0
 fi
 open --env "EARS_PLUGIN_ROOT=$root" "$app"
-echo "ears is open: the panel floats over your meeting and the dot in the menu bar has the controls."
+echo "ears is open: the panel floats over your meeting and ears in the menu bar has the controls."
 echo "Suggested answers still come from the meeting window (see \"Live answers\" in the README)."

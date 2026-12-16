@@ -11,6 +11,8 @@ jobs:
   test:
     runs-on: macos-latest # Apple Silicon
     timeout-minutes: 30
+    env:
+      UV_PYTHON: "3.12" # same as the plugin's own environment
     steps:
       - uses: actions/checkout@v4
 

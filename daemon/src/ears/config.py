@@ -26,9 +26,21 @@ class Config:
     past_chats_days: int = 90  # only chats touched in this many days are indexed
     past_chats_exclude: list[str] = field(default_factory=list)  # project paths left out
     cloud_speech_only: bool = True  # send a cloud engine only audio with speech in it
+    names: list[str] = field(default_factory=list)  # names and terms to spell right
+    # set from the ears app
+    answer_length: str = "short"  # "short" | "detailed"
+    answer_language: str = "same"  # "same" (as the question) | "en" | "ja" | "hi"
+    effort: str = "balanced"  # "fastest" | "balanced" | "deepest"
+    project_folder: str = ""  # for the pre-meeting brief ("" = the meeting window's folder)
+    past_meetings: bool = True  # earlier ears summaries may feed the brief
+    brief_github: bool = True  # the brief may list GitHub issues and PRs (read-only)
+    hide_from_sharing: bool = True  # the app's panel is left out of screen sharing
+    mic_local: bool = False  # the mic is transcribed on this Mac, meeting audio in the cloud
 
 
 LIVE_ANSWERS = ("questions", "trigger", "off")
+CHOICES = {"answer_length": ("short", "detailed"), "answer_language": ("same", "en", "ja", "hi"),
+           "effort": ("fastest", "balanced", "deepest")}
 
 _warning: str | None = None
 
@@ -51,9 +63,10 @@ def _num(v) -> bool:
 
 
 def _ok(name: str, v) -> bool:
-    if name in ("languages", "providers", "wake_words", "past_chats_exclude"):
+    if name in ("languages", "providers", "wake_words", "past_chats_exclude", "names"):
         return _str_list(v)
-    if name in ("local_only_default", "consent_ack", "past_chats", "cloud_speech_only"):
+    if name in ("local_only_default", "consent_ack", "past_chats", "cloud_speech_only",
+                "past_meetings", "brief_github", "hide_from_sharing", "mic_local"):
         return isinstance(v, bool)
     if name in ("audio_retention_days", "past_chats_days"):  # <= 0 would delete all past audio
         return isinstance(v, int) and not isinstance(v, bool) and v >= 1
@@ -61,6 +74,10 @@ def _ok(name: str, v) -> bool:
         return isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9._-]+", v) is not None and ".." not in v
     if name == "live_answers":
         return v in LIVE_ANSWERS
+    if name in CHOICES:
+        return v in CHOICES[name]
+    if name == "project_folder":
+        return isinstance(v, str) and len(v) <= 1024 and "\n" not in v
     return isinstance(v, dict)
 
 

@@ -59,6 +59,24 @@ def test_reinstalls_when_version_differs(plugin, tmp_path):
     assert (venv / ".plugin-version").read_text().strip() == "1.2.3"
 
 
+@pytest.mark.parametrize("installed", ["2.0.0", "1.10.0", "1.2.4"])
+def test_never_downgrades_a_newer_venv(plugin, tmp_path, installed):
+    # final review I-3: an older plugin's shim must not replace a newer ears in the venv
+    home = tmp_path / "h"
+    venv = home / "eh" / "venv"
+    (venv / "bin").mkdir(parents=True)
+    script(venv / "bin" / "python", 'echo "py $@"\n')
+    (venv / ".plugin-version").write_text(installed + "\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    script(bindir / "uv", f'echo "uv $@" >> {tmp_path}/uv-log\n')
+    r = run(plugin, home, f"{bindir}:/usr/bin:/bin", "stop")
+    assert r.returncode == 0 and r.stdout.strip() == "py -P -m ears.cli stop"
+    assert not (tmp_path / "uv-log").exists()
+    assert (venv / ".plugin-version").read_text().strip() == installed
+    assert f"ears {installed} is installed" in r.stderr and "1.2.3" in r.stderr
+
+
 def test_missing_uv_without_brew_prints_install_command(plugin, tmp_path):
     home = tmp_path / "h"
     empty = tmp_path / "empty"

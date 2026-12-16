@@ -44,8 +44,12 @@ func fail(_ code: ExitCode, _ message: String) -> Never {
     exit(code.rawValue)
 }
 
-/// The app macOS asks permission for: the terminal that started the helper.
+/// The app macOS asks permission for: ears.app when the recording was started from it
+/// (its launcher sets EARS_RESPONSIBLE_APP), otherwise the terminal that started the helper.
 let permissionApp: String = {
+    if let app = ProcessInfo.processInfo.environment["EARS_RESPONSIBLE_APP"], !app.isEmpty {
+        return app
+    }
     if let program = ProcessInfo.processInfo.environment["TERM_PROGRAM"], !program.isEmpty {
         return "your terminal app (\(program))"
     }

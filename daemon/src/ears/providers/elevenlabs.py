@@ -395,10 +395,15 @@ class ElevenLabsLive:
     ("speaker_0@2"), because a new session numbers speakers afresh."""
 
     name = "elevenlabs"
+    KEYTERMS_MAX = 50  # the docs give no limit; keep the URL short
+    KEYTERM_LEN = 50
 
     def __init__(self, api_key: str, url: str = DEFAULT_URL):
         # The daemon sets this for system audio before start(); the mic is always "You".
         self.diarize = False
+        self.keyterms: list[str] = []  # the names list; the model is biased towards them
+        self._keyterms_on = True
+        self._terms = ""
         self._timer: asyncio.Task | None = None
         self._key = api_key
         self._url = url
@@ -431,13 +436,29 @@ class ElevenLabsLive:
         if self.diarize:
             query["diarize"] = "true"  # speaker ids (Scribe v3 Live only)
         self._params = urlencode(query)
+        terms = [t[:self.KEYTERM_LEN] for t in self.keyterms
+                 if isinstance(t, str) and t.strip()][:self.KEYTERMS_MAX]
+        self._terms = urlencode({"keyterms": terms}, doseq=True) if terms else ""
         await self._connect()
         self._timer = asyncio.create_task(self._watch())
 
     async def _connect(self) -> None:
         try:
+            await self._open()
+        except ProviderError as e:
+            if not (self._terms and self._keyterms_on and getattr(e, "http_4xx", False)):
+                raise
+            log.warning("elevenlabs refused the key terms; connecting without them")
+            self._keyterms_on = False  # for this engine's later sockets too
+            await self._open()
+
+    async def _open(self) -> None:
+        params = self._params
+        if self._terms and self._keyterms_on:
+            params += "&" + self._terms
+        try:
             ws = await websockets.connect(
-                f"{self._url}?{self._params}",
+                f"{self._url}?{params}",
                 additional_headers={"xi-api-key": self._key},
                 open_timeout=15,
                 close_timeout=2,
@@ -447,7 +468,8 @@ class ElevenLabsLive:
             code = e.response.status_code
             kind = "auth" if code in (401, 403) else "quota" if code in (402, 429) else "other"
             err = ProviderError(f"elevenlabs refused the connection (HTTP {code})", kind=kind)
-            if self.diarize and kind == "other" and 400 <= code < 500:
+            err.http_4xx = kind == "other" and 400 <= code < 500
+            if self.diarize and err.http_4xx and not (self._terms and self._keyterms_on):
                 err.diarize_refused = True  # e.g. diarize not allowed: retry without it
             raise err from None
         except (OSError, TimeoutError, websockets.WebSocketException) as e:

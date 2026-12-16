@@ -26,6 +26,11 @@ class State:
     attached: list[str] = field(default_factory=list)
     error: str | None = None
     live: bool = True  # live answers for this recording (/listen live on|off)
+    paused: bool = False  # /listen pause: the daemon drops audio until resumed
+    paused_at: float | None = None
+    # what the recording daemon can do: None = started by an older ears (no SIGUSR1
+    # handler: the signal would end it); [] = starting; "pause" once its handler is in
+    features: list[str] | None = None
 
 
 def _is_num(v) -> bool:
@@ -63,6 +68,13 @@ def read() -> State | None:
             return None
         if not isinstance(d.get("live", True), bool):
             d.pop("live")  # a bad value only loses the switch, not the whole state
+        if not isinstance(d.get("paused", False), bool):
+            d.pop("paused")
+        if d.get("paused_at") is not None and not _is_num(d.get("paused_at")):
+            d.pop("paused_at")
+        f = d.get("features")
+        if f is not None and not (isinstance(f, list) and all(isinstance(x, str) for x in f)):
+            d.pop("features")
         names = {f.name for f in fields(State)}
         return State(**{k: v for k, v in d.items() if k in names})
     except Exception:
@@ -85,6 +97,16 @@ def _write(s: State) -> None:
 
 def write(s: State) -> None:
     with _lock():
+        _write(s)
+
+
+def write_new(s: State) -> None:
+    """Write a new recording's state, keeping any features its daemon already noted
+    (it may get there first)."""
+    with _lock():
+        cur = read()
+        if cur is not None and cur.session == s.session and cur.features:
+            s.features = sorted(set(cur.features) | set(s.features or []))
         _write(s)
 
 

@@ -1,4 +1,5 @@
-"""`ears` command line: start, stop, status, attach, live, setup, daemon (internal)."""
+"""`ears` command line: start, stop, status, attach, live, pause, resume, setup, api (for
+the ears app), daemon (internal)."""
 
 import argparse
 import asyncio
@@ -118,7 +119,8 @@ def planned_engines(cfg: config.Config, mode: str, local: bool, has_key: Callabl
             if p != "whisper_local" and has_key(p):
                 engine = p
                 break
-    return {src: engine for src in SOURCES[mode].split(",")}
+    return {src: ("whisper_local" if src == "mic" and cfg.mic_local else engine)
+            for src in SOURCES[mode].split(",")}
 
 
 def _engine_line(engines: dict[str, str]) -> str:
@@ -171,9 +173,9 @@ def cmd_start(args, deps: Deps) -> int:
                           start_new_session=True, cwd=str(session))
     finally:
         log.close()
-    state.write(state.State(pid=proc.pid, session=str(session), started_at=now,
-                            mode=args.mode, local_only=local, owner=owner,
-                            live=cfg.live_answers != "off"))
+    state.write_new(state.State(pid=proc.pid, session=str(session), started_at=now,
+                                mode=args.mode, local_only=local, owner=owner,
+                                live=cfg.live_answers != "off", features=[]))
 
     error = _watch_start(proc, session, deps, SOURCES[args.mode].split(","))
     if error:
@@ -343,6 +345,9 @@ def cmd_status(args, deps: Deps) -> int:
         engine = info.get("engine") if isinstance(info, dict) else None
         parts.append(f"{SOURCE_LABELS[src]}: {engine or 'starting'}")
     mark = " (unverified)" if _unknown(s, deps) else ""
+    if s.paused:
+        since = f" for {elapsed(deps.now() - s.paused_at)}" if s.paused_at else ""
+        parts.append(f"paused{since}")
     out(f"● REC{mark} {elapsed(deps.now() - s.started_at)} · " + " · ".join(parts))
     out(_live_line(s, deps))
     warnings = status.get("warnings")
@@ -423,6 +428,57 @@ def cmd_live(args, deps: Deps) -> int:
         out(f"Live answers turned {args.value} for this recording.")
     out(_live_line(s, deps))
     return 0
+
+
+# --- pause / resume ------------------------------------------------------------
+
+
+OLD_DAEMON = "This recording was started by an older ears; stop and start it again to use pause."
+
+
+def can_signal(s: state.State, deps: Deps) -> bool:
+    """SIGUSR1 is safe: the daemon is ours and has its handler installed (the default
+    action of SIGUSR1 ends a process)."""
+    return "pause" in (s.features or []) and _is_ours(s, deps)
+
+
+def _set_pause(on: bool, deps: Deps) -> int:
+    out = deps.out
+    s = state.read()
+    if not _live(s, deps):
+        out("Not recording.")
+        return 1
+    if s.features is None:
+        out(OLD_DAEMON)
+        return 1
+    if s.paused == on:
+        out("Already paused. Resume with /listen resume." if on else "Not paused.")
+        return 0
+    now = deps.now()
+
+    def flip(st: state.State) -> state.State:
+        st.paused, st.paused_at = on, (now if on else None)
+        return st
+
+    state.update(flip)
+    if can_signal(s, deps):  # the daemon also polls state.json, so this is only faster
+        try:
+            deps.kill(s.pid, signal.SIGUSR1)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if on:
+        out("⏸ Paused. Nothing is recorded or sent until you resume (/listen resume).")
+    else:
+        out("● Resumed.")
+    return 0
+
+
+def cmd_pause(args, deps: Deps) -> int:
+    return _set_pause(True, deps)
+
+
+def cmd_resume(args, deps: Deps) -> int:
+    return _set_pause(False, deps)
 
 
 # --- setup ---------------------------------------------------------------------
@@ -512,6 +568,9 @@ def build_wiring(cfg: config.Config, local_only: bool, get_key: Callable[[str], 
 
 
 def cmd_daemon(args, deps: Deps, run: Callable | None = None, get_key=keys.get) -> int:
+    # first of all: SIGUSR1 (pause, names) must not end the recording before the
+    # daemon's own handler is installed
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
     from ears import credit, daemon
 
     run = run or daemon.run
@@ -530,6 +589,15 @@ def cmd_daemon(args, deps: Deps, run: Callable | None = None, get_key=keys.get) 
     return asyncio.run(amain())
 
 
+# --- api (for the ears app) -----------------------------------------------------
+
+
+def cmd_api(args, deps: Deps) -> int:
+    from ears import api
+
+    return api.main(out=deps.out)
+
+
 # --- entry ---------------------------------------------------------------------
 
 
@@ -544,6 +612,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status")
     at = sub.add_parser("attach")
     at.add_argument("--session-id")
+    sub.add_parser("pause")
+    sub.add_parser("api")
+    sub.add_parser("resume")
     lv = sub.add_parser("live")
     lv.add_argument("value", nargs="?", choices=["on", "off"])
     se = sub.add_parser("setup")
@@ -558,7 +629,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"start": cmd_start, "stop": cmd_stop, "status": cmd_status, "attach": cmd_attach,
-            "live": cmd_live, "setup": cmd_setup, "daemon": cmd_daemon}
+            "live": cmd_live, "pause": cmd_pause, "resume": cmd_resume, "api": cmd_api, "setup": cmd_setup,
+            "daemon": cmd_daemon}
 
 
 def main(argv: list[str] | None = None, deps: Deps | None = None) -> int:

@@ -1,7 +1,7 @@
 ---
 description: Record your mic and meeting audio into a live transcript Claude can read
-argument-hint: [mic|meeting|both|stop|status|setup|attach|live [on|off]] [--local] [--ack-consent] [--local-default on|off] [--key elevenlabs]
-allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/ears:*)
+argument-hint: [mic|meeting|both|stop|pause|resume|status|setup|attach|app|live [on|off]] [--local] [--ack-consent] [--local-default on|off] [--key elevenlabs]
+allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/bin/ears:*), Bash(${CLAUDE_PLUGIN_ROOT}/app/open.sh)
 ---
 
 The user ran `/listen $ARGUMENTS`. Use the Bash tool to run one `ears` command and show its output to the user as it is. Do not summarise it or add to it.
@@ -10,11 +10,11 @@ The user ran `/listen $ARGUMENTS`. Use the Bash tool to run one `ears` command a
 
 Split the arguments on spaces. Every token must be one of these, and nothing else is allowed:
 
-`mic`, `meeting`, `both`, `--local`, `stop`, `status`, `attach`, `setup`, `--ack-consent`, `--local-default` (which must be followed by `on` or `off`), `--key` (which must be followed by `elevenlabs`), `live` (which may be followed by `on` or `off`). `on` and `off` are allowed only right after `live` or `--local-default`.
+`mic`, `meeting`, `both`, `--local`, `stop`, `pause`, `resume`, `status`, `attach`, `app`, `setup`, `--ack-consent`, `--local-default` (which must be followed by `on` or `off`), `--key` (which must be followed by `elevenlabs`), `live` (which may be followed by `on` or `off`). `on` and `off` are allowed only right after `live` or `--local-default`.
 
 If any other token appears, or any token contains a shell metacharacter (`;` `&` `|` `<` `>` `$` a backtick, a quote, a backslash, a parenthesis, a newline), run NOTHING. Print this and stop:
 
-`Usage: /listen [mic|meeting|both|stop|status|setup|attach|live [on|off]] [--local] [--ack-consent] [--local-default on|off] [--key elevenlabs]`
+`Usage: /listen [mic|meeting|both|stop|pause|resume|status|setup|attach|app|live [on|off]] [--local] [--ack-consent] [--local-default on|off] [--key elevenlabs]`
 
 Build the command only from those tokens, never from other text in the arguments.
 
@@ -22,8 +22,9 @@ If the Bash tool is denied (a meeting window started with the ears channel, whic
 
 ## Choose the sub-command
 
-- First token `stop`, `status` or `setup`: run `${CLAUDE_PLUGIN_ROOT}/bin/ears <the tokens>`.
+- First token `stop`, `pause`, `resume`, `status` or `setup`: run `${CLAUDE_PLUGIN_ROOT}/bin/ears <the tokens>`. `pause` stops recording and sending audio until `resume`; the recording itself keeps going.
 - First token `attach`: run `${CLAUDE_PLUGIN_ROOT}/bin/ears attach --session-id=${CLAUDE_SESSION_ID}`.
+- `app` (alone, with no other token): run `${CLAUDE_PLUGIN_ROOT}/app/open.sh` with no arguments. If `app` comes with any other token, run NOTHING: print the usage line above and stop. It builds the ears app into `~/Applications/ears.app` if it is missing or older than the plugin (about a minute), then opens it. If it says the Command Line Tools are missing, tell the user to run `xcode-select --install`.
 - First token `live` (alone, or followed by exactly one `on` or `off`): run `${CLAUDE_PLUGIN_ROOT}/bin/ears live <on|off if given>`. It switches live answers (suggested answers to questions asked in the meeting) for the current recording, or shows whether they are on.
 - Otherwise (no arguments, or only `mic`, `meeting`, `both`, `--local`): run `${CLAUDE_PLUGIN_ROOT}/bin/ears start <the tokens> --session-id=${CLAUDE_SESSION_ID}`. With no source, `start` records both mic and meeting audio.
 

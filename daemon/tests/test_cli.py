@@ -978,3 +978,113 @@ def test_status_without_cloud_audio_has_no_sent_line(ears_home, root):
     deps = make_deps(root)
     cli.main(["status"], deps)
     assert not any("sent to the cloud" in l for l in deps.lines)
+
+
+# --- pause / resume (0.4) -----------------------------------------------------------------
+
+
+def test_pause_and_resume_switch_state_and_poke_the_daemon(ears_home, root):
+    write_state(ears_home / "sessions" / "a", features=["pause"])
+    sent = []
+    deps = make_deps(root, kill=lambda pid, sig: sent.append((pid, sig)))
+    assert cli.main(["pause"], deps) == 0
+    s = state.read()
+    assert s.paused is True and s.paused_at == NOW
+    assert sent == [(4242, signal.SIGUSR1)]
+    assert deps.lines[0].startswith("⏸ Paused")
+    deps = make_deps(root, kill=lambda pid, sig: sent.append((pid, sig)))
+    assert cli.main(["pause"], deps) == 0
+    assert deps.lines == ["Already paused. Resume with /listen resume."]
+    deps = make_deps(root, kill=lambda pid, sig: sent.append((pid, sig)))
+    assert cli.main(["resume"], deps) == 0
+    assert state.read().paused is False and state.read().paused_at is None
+    assert deps.lines[0].startswith("● Resumed")
+    assert len(sent) == 2
+    deps = make_deps(root)
+    assert cli.main(["resume"], deps) == 0
+    assert deps.lines == ["Not paused."]
+
+
+def test_pause_when_not_recording(ears_home, root):
+    deps = make_deps(root)
+    assert cli.main(["pause"], deps) == 1
+    assert deps.lines == ["Not recording."]
+    write_state(ears_home / "sessions" / "a", stopped_at=NOW - 5)
+    deps = make_deps(root)
+    assert cli.main(["resume"], deps) == 1
+    assert state.read().paused is False
+
+
+def test_pause_refused_for_a_recording_started_by_an_older_ears(ears_home, root):
+    # review I6: an older daemon has no SIGUSR1 handler, and the signal would end it
+    write_state(ears_home / "sessions" / "a")  # no features: written by an older ears
+    sent = []
+    deps = make_deps(root, kill=lambda pid, sig: sent.append((pid, sig)))
+    assert cli.main(["pause"], deps) == 1
+    assert deps.lines == [cli.OLD_DAEMON]
+    assert cli.OLD_DAEMON == ("This recording was started by an older ears; stop and start it "
+                              "again to use pause.")
+    assert sent == [] and state.read().paused is False
+
+
+def test_pause_while_the_daemon_is_starting_is_applied_without_a_signal(ears_home, root):
+    write_state(ears_home / "sessions" / "a", features=[])  # handler not installed yet
+    sent = []
+    deps = make_deps(root, kill=lambda pid, sig: sent.append((pid, sig)))
+    assert cli.main(["pause"], deps) == 0
+    assert state.read().paused is True and sent == []  # the daemon reads it when ready
+
+
+def test_start_writes_an_empty_feature_list(ready, root):
+    deps = make_deps(root)
+    assert cli.main(["start"], deps) == 0
+    assert state.read().features == []
+
+
+def test_start_never_clobbers_features_the_daemon_already_wrote(ready, root):
+    # re-review: the daemon may announce "pause" before start writes state.json
+    def spawn(cmd, **kw):
+        sess = cmd[cmd.index("--session") + 1]
+        state.write(state.State(pid=4242, session=sess, started_at=NOW, features=["pause"]))
+        return type("P", (), {"pid": 4242, "poll": lambda self: None})()
+
+    deps = make_deps(root, spawn=spawn)
+    assert cli.main(["start"], deps) == 0
+    assert state.read().features == ["pause"]
+
+
+def test_daemon_ignores_sigusr1_before_anything_else(ready, root, monkeypatch):
+    seen = {}
+
+    def spy(*a, **k):
+        seen["usr1"] = signal.getsignal(signal.SIGUSR1)
+        raise RuntimeError("stop here")
+
+    old = signal.getsignal(signal.SIGUSR1)
+    monkeypatch.setattr(cli, "build_wiring", spy)
+
+    class Args:
+        session = str(ready / "sessions" / "a")
+        mode = "both"
+        local = True
+
+    try:
+        with pytest.raises(RuntimeError):
+            cli.cmd_daemon(Args, make_deps(root))
+    finally:
+        signal.signal(signal.SIGUSR1, old)
+    assert seen["usr1"] == signal.SIG_IGN
+
+
+def test_status_shows_paused(ears_home, root):
+    write_state(ears_home / "sessions" / "a", mode="mic", paused=True, paused_at=NOW - 65)
+    deps = make_deps(root)
+    cli.main(["status"], deps)
+    assert deps.lines[0].endswith("· paused for 00:01:05")
+
+
+def test_planned_engines_with_mic_on_this_mac():
+    cfg = config.Config(mic_local=True)
+    assert cli.planned_engines(cfg, "both", False, lambda p: True) == {
+        "mic": "whisper_local", "system": "elevenlabs"}
+    assert cli.planned_engines(cfg, "meeting", False, lambda p: True) == {"system": "elevenlabs"}

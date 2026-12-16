@@ -128,3 +128,29 @@ def test_bad_live_value_is_ignored_not_fatal(ears_home):
     (home() / "state.json").write_text(json.dumps(d))
     s = state.read()
     assert s is not None and s.live is True
+
+
+def test_paused_defaults_and_bad_value(ears_home):
+    import json as _json
+
+    state.write(state.State(pid=1, session="/s", started_at=1.0))
+    s = state.read()
+    assert s.paused is False and s.paused_at is None
+    d = _json.loads((ears_home / "state.json").read_text())
+    d["paused"] = "yes"
+    d["paused_at"] = "noon"
+    (ears_home / "state.json").write_text(_json.dumps(d))
+    s = state.read()
+    assert s is not None and s.paused is False and s.paused_at is None
+
+
+def test_features_round_trip_and_bad_values_are_dropped(ears_home):
+    state.write(state.State(pid=1, session="/s", started_at=1.0, features=["pause"]))
+    assert state.read().features == ["pause"]
+    d = json.loads((ears_home / "state.json").read_text())
+    d["features"] = "pause"
+    (ears_home / "state.json").write_text(json.dumps(d))
+    assert state.read().features is None
+    d.pop("features")
+    (ears_home / "state.json").write_text(json.dumps(d))
+    assert state.read().features is None  # written by an older ears

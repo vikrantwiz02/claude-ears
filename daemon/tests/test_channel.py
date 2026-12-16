@@ -223,8 +223,10 @@ def test_question_after_attach_sends_one_event_with_context(sess):
     assert "[00:00:05] You (en): We shipped the beta yesterday." in content  # seeded context
     assert "[00:00:12] Others-1 (en): Nice work." in content
     assert content.index("Nice work.") < content.index("When is the GA release?")
-    assert ev["meta"] == {"speaker": "Others-1", "at": "00:00:20", "lang": "en",
-                          "kind": "question", "count": "1", "past_chats": "0"}
+    meta = dict(ev["meta"])
+    assert re.fullmatch(r"[0-9a-f]{16}", meta.pop("eid"))
+    assert meta == {"speaker": "Others-1", "at": "00:00:20", "lang": "en",
+                    "kind": "question", "count": "1", "past_chats": "0"}
 
 
 def test_meta_keys_are_safe_and_values_strings(sess):
@@ -615,7 +617,7 @@ def test_normal_window_gets_an_inert_server(ears_home, monkeypatch):
     assert srv.serve() == 0
     init, ping, listed, call = sent(out)
     assert init["result"] == {"protocolVersion": "2025-06-18", "capabilities": {},
-                              "serverInfo": {"name": "ears", "version": "0.2.2"}}
+                              "serverInfo": {"name": "ears", "version": "0.4.0"}}
     assert ping["result"] == {} and listed["result"] == {"tools": []} and "error" in call
     assert srv.thread is None and srv.indexer is None
     assert not (ears_home / "channel.json").exists()
@@ -651,7 +653,7 @@ def test_shim_without_venv_answers_as_an_idle_server(tmp_path):
     assert code == 0
     assert init == {"jsonrpc": "2.0", "id": 1, "result": {
         "protocolVersion": "2025-11-25", "capabilities": {},
-        "serverInfo": {"name": "ears", "version": "0.2.2"}}}
+        "serverInfo": {"name": "ears", "version": "0.4.0"}}}
     assert ping == {"jsonrpc": "2.0", "id": "b", "result": {}}
     assert listed["result"] == {"tools": []}
     assert unknown["id"] == 4 and unknown["error"]["code"] == -32601
@@ -1039,3 +1041,76 @@ def test_batched_duplicates_by_text_attach_once(past, sess, monkeypatch):
     add(sess, "s-2", "Second longer question here, what is it?", start=2.0)
     r.settle()
     assert r.events()[0]["meta"]["past_chats"] == "1"
+
+
+# --- answer capture (0.4): eid per event, event log, <ears-answer> block -------------------
+
+
+def test_every_event_gets_its_own_eid_and_is_logged(sess):
+    from ears import answers
+
+    r = Rig()
+    r.tick()
+    add(sess, "s-1", "What is the capital of Japan?", start=20.0)
+    r.settle()
+    add(sess, "s-2", "And the capital of France?", start=40.0)
+    r.settle(12)
+    assert len(r.events) == 2
+    eids = [e["meta"]["eid"] for e in r.events]
+    assert len(set(eids)) == 2
+    logged = answers.read_events(sess)
+    assert [e["eid"] for e in logged] == eids
+    first = logged[0]
+    assert first["kind"] == "question" and first["speaker"] == "Others-1"
+    assert first["t"] == 20.0 and first["at"] == "00:00:20" and first["lang"] == "en"
+    assert first["questions"] == [{"id": "s-1", "speaker": "Others-1", "t": 20.0,
+                                   "at": "00:00:20", "lang": "en",
+                                   "text": "What is the capital of Japan?"}]
+    assert isinstance(first["ts"], float)
+
+
+def test_event_log_failure_never_blocks_the_event(sess, monkeypatch):
+    from ears import answers
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(answers, "log_event", boom)
+    r = Rig()
+    r.tick()
+    add(sess, "s-1", "What is the capital of Japan?")
+    r.settle()
+    assert len(r.events) == 1
+
+
+def test_instructions_ask_for_the_answer_block():
+    text = channel.INSTRUCTIONS
+    for phrase in ("<ears-answer>", "</ears-answer>", '"eid"', '"say"', '"confidence"',
+                   '"high"', '"medium"', '"unsure"', '"sources"', '"skip": true', "meeting",
+                   "chat", "repo", "github", "brief", "general", "eid attribute",
+                   "one line"):
+        assert phrase in text, phrase
+
+
+def test_answer_settings_ride_on_the_event_when_not_default(sess, ears_home):
+    (ears_home / "config.toml").write_text(
+        'answer_length = "detailed"\nanswer_language = "hi"\neffort = "fastest"\n')
+    r = Rig()
+    r.tick()
+    add(sess, "s-1", "What is the capital of Japan?")
+    r.settle()
+    m = r.events[0]["meta"]
+    assert (m["length"], m["answer_lang"], m["depth"]) == ("detailed", "hi", "fastest")
+
+
+def test_default_answer_settings_add_nothing(sess):
+    r = Rig()
+    r.tick()
+    add(sess, "s-1", "What is the capital of Japan?")
+    r.settle()
+    assert not {"length", "answer_lang", "depth"} & set(r.events[0]["meta"])
+
+
+def test_instructions_explain_the_answer_settings():
+    for phrase in ("length", "answer_lang", "depth", "detailed", "fastest", "deepest"):
+        assert phrase in channel.INSTRUCTIONS, phrase

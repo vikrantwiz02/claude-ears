@@ -1510,3 +1510,244 @@ async def test_gate_failing_mid_recording_switches_to_sending_everything(
     assert log.count("speech detector failed") == 1
     status = json.loads((session / "status.json").read_text())["sources"]["mic"]
     assert status["speech_only"] is False
+
+
+# --- pause / resume (0.4) ----------------------------------------------------------------
+
+
+def _pause_between(monkeypatch, a, b):
+    """Pause when the mic reaches `a` s of audio and resume at `b` s (sample time)."""
+    real = daemon._Daemon._ingest
+
+    def ingest(self, src, pcm):
+        pos = self.samples.get(0, 0) / RATE
+        if src == 0 and a <= pos < b and not self.paused:
+            self._set_paused(True)
+        elif src == 0 and pos >= b and self.paused:
+            self._set_paused(False)
+        real(self, src, pcm)
+
+    monkeypatch.setattr(daemon._Daemon, "_ingest", ingest)
+
+
+async def test_paused_audio_reaches_no_engine_and_is_not_stored(session, tmp_path, monkeypatch):
+    # en 0-3.9 s, ja 4.9-8.4 s (said while paused), en 9.4-13.3 s
+    mic = _wav(tmp_path / "mic.wav", ["en", 1.0, "ja", 1.0, "en", 1.0])
+    _pause_between(monkeypatch, 4.5, 9.0)
+    make = Maker(elevenlabs=lambda: FakeProvider("elevenlabs", [(EN, "en"), (EN, "en")]),
+                 whisper_local=_local())
+    ledger = Ledger(path=session.parent / "usage.json", minutes={})
+    rc = await _run(session, _capture(mic), make, has_key=lambda n: n == "elevenlabs",
+                    ledger=ledger)
+    assert rc == 0
+    cloud, = make.of("elevenlabs")
+    for t, n in cloud.sends:  # nothing between pause and resume was sent
+        end = t + n / 2 / RATE
+        assert end <= 4.5 + 0.03 or t >= 9.0 - 0.03, (t, end)
+    spoken = [l for l in events.latest(session) if l.speaker == "You"]
+    assert [l.text for l in spoken] == [EN, EN]
+    audio, _ = sf.read(str(session / "audio-mic.flac"), dtype="int16")
+    assert len(audio) >= 14 * RATE  # the timeline keeps its length...
+    assert not audio[int(4.6 * RATE):int(8.9 * RATE)].any()  # ...but holds no paused audio
+    assert audio[int(5.5 * RATE):int(7.5 * RATE)].size > 0
+    marks = [l for l in events.latest(session) if l.speaker == "ears"]
+    assert [m.text for m in marks] == ["— paused 00:00:04–00:00:09 —"]
+    assert "— paused 00:00:04–00:00:09 —" in (session / "transcript.md").read_text()
+
+
+async def test_paused_audio_reaches_local_engine_as_silence(session, tmp_path, monkeypatch):
+    mic = _wav(tmp_path / "mic.wav", ["en", 1.0, "ja", 1.0, "en", 1.0])
+    _pause_between(monkeypatch, 4.5, 9.0)
+    make = Maker(whisper_local=_local((EN, "en"), (EN, "en"), (JA, "ja")))
+    rc = await _run(session, _capture(mic), make)
+    assert rc == 0
+    texts = [l.text for l in events.latest(session) if l.speaker == "You"]
+    assert texts == [EN, EN]  # the Japanese said while paused never reached the engine
+
+
+async def test_pause_from_state_and_status(session, tmp_path):
+    """`ears pause` writes state.json and pokes the daemon; the daemon also polls."""
+    mic = _wav(tmp_path / "mic.wav", [0.5])
+    stop = asyncio.Event()
+    make = Maker(whisper_local=_local())
+    task = asyncio.create_task(_run(session, _capture("--hold", mic), make, stop_event=stop))
+    try:
+        await _until(lambda: (session / "status.json").exists())
+        state.update(lambda s: setattr(s, "paused", True) or s)
+        await _until(lambda: json.loads((session / "status.json").read_text()).get("paused") is True)
+        await _until(lambda: any(r["speaker"] == "ears" for r in _rows(session)))
+        state.update(lambda s: setattr(s, "paused", False) or s)
+        await _until(lambda: json.loads((session / "status.json").read_text()).get("paused") is False)
+    finally:
+        stop.set()
+    assert await task == 0
+    (mark,) = [l for l in events.latest(session) if l.speaker == "ears"]
+    assert re.fullmatch(r"— paused \d\d:\d\d:\d\d–\d\d:\d\d:\d\d —", mark.text)
+
+
+async def test_stop_while_paused_closes_the_marker(session, tmp_path):
+    state.update(lambda s: setattr(s, "paused", True) or s)
+    mic = _wav(tmp_path / "mic.wav", ["en", 1.0])
+    make = Maker(whisper_local=_local((EN, "en")))
+    rc = await _run(session, _capture(mic), make)
+    assert rc == 0
+    assert [l.speaker for l in events.latest(session)] == ["ears"]  # nothing was heard
+    (mark,) = events.latest(session)
+    assert re.fullmatch(r"— paused 00:00:00–00:00:0\d —", mark.text)
+
+
+async def test_daemon_says_it_supports_pause_once_its_handler_is_in(session, tmp_path):
+    state.update(lambda s: setattr(s, "features", []) or s)
+    mic = _wav(tmp_path / "mic.wav", [0.5])
+    stop = asyncio.Event()
+    make = Maker(whisper_local=_local())
+    old = signal.getsignal(signal.SIGUSR1)
+    task = asyncio.create_task(_run(session, _capture("--hold", mic), make, stop_event=stop))
+    try:
+        await _until(lambda: "pause" in (state.read().features or []))
+    finally:
+        stop.set()
+    assert await task == 0
+    assert signal.getsignal(signal.SIGUSR1) == old  # put back as it was
+
+
+async def test_daemon_announces_pause_again_if_start_wrote_state_after_it(session, tmp_path):
+    other = state.read()
+    state.write(state.State(pid=os.getpid(), session=str(tmp_path / "older"), started_at=1.0))
+    mic = _wav(tmp_path / "mic.wav", [0.5])
+    stop = asyncio.Event()
+    make = Maker(whisper_local=_local())
+    task = asyncio.create_task(_run(session, _capture("--hold", mic), make, stop_event=stop))
+    try:
+        await _until(lambda: (session / "status.json").exists())
+        other.features = []  # start's write lands after the daemon's first announcement
+        state.write(other)
+        await _until(lambda: "pause" in (state.read().features or []))
+    finally:
+        stop.set()
+    assert await task == 0
+
+
+async def test_state_rewritten_by_an_older_ears_does_not_resume_a_paused_recording(
+        session, tmp_path, ears_home):
+    # final review I-3: a 0.2.2 cli rewrites state.json without paused/paused_at/features
+    mic = _wav(tmp_path / "mic.wav", [0.5])
+    stop = asyncio.Event()
+    make = Maker(whisper_local=_local())
+    task = asyncio.create_task(_run(session, _capture("--hold", mic), make, stop_event=stop))
+    try:
+        await _until(lambda: "pause" in (state.read().features or []))
+        await _until(lambda: (session / "status.json").exists())
+        state.update(lambda s: setattr(s, "paused", True) or setattr(s, "paused_at", 123.0) or s)
+        await _until(lambda: json.loads((session / "status.json").read_text()).get("paused") is True)
+        raw = json.loads((ears_home / "state.json").read_text())
+        for k in ("paused", "paused_at", "features"):
+            raw.pop(k)
+        (ears_home / "state.json").write_text(json.dumps(raw))
+        os.kill(os.getpid(), signal.SIGUSR1)
+        await _until(lambda: "pause" in (state.read().features or []))
+        await asyncio.sleep(0.6)  # a few ticker rounds
+        assert json.loads((session / "status.json").read_text()).get("paused") is True
+        s = state.read()
+        assert s.paused is True and s.paused_at == 123.0 and "pause" in s.features
+    finally:
+        stop.set()
+    assert await task == 0
+
+
+async def test_sigusr1_rereads_the_pause_switch(session, tmp_path):
+    mic = _wav(tmp_path / "mic.wav", [0.5])
+    stop = asyncio.Event()
+    make = Maker(whisper_local=_local())
+    old = daemon.RETRY_S
+    daemon.RETRY_S = 60.0  # no polling: only the signal can pause it
+    task = asyncio.create_task(_run(session, _capture("--hold", mic), make, stop_event=stop))
+    try:
+        await _until(lambda: (session / "audio-mic.flac").exists())
+        state.update(lambda s: setattr(s, "paused", True) or s)
+        os.kill(os.getpid(), signal.SIGUSR1)
+        await _until(lambda: any(r["speaker"] == "ears" for r in _rows(session)))
+    finally:
+        daemon.RETRY_S = old
+        stop.set()
+    assert await task == 0
+
+
+# --- names list (0.4) ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_dictionary(monkeypatch):
+    from ears import names
+
+    monkeypatch.setattr(names, "_words", frozenset())
+
+
+async def test_finals_are_corrected_from_the_names_list(session, tmp_path, ears_home,
+                                                        no_dictionary):
+    (ears_home / "config.toml").write_text('names = ["Qin"]\nproviders = ["whisper_local"]\n')
+    mic = _wav(tmp_path / "mic.wav", ["en", 1.0])
+    make = Maker(whisper_local=_local(("Rin, can you check with the founder?", "en")))
+    rc = await _run(session, _capture(mic), make)
+    assert rc == 0
+    (line,) = events.latest(session)
+    assert line.text == "Qin, can you check with the founder?"
+    assert line.fixes == [{"from": "Rin", "to": "Qin"}]
+
+
+async def test_romanized_revision_is_corrected_too(session, tmp_path, ears_home, monkeypatch,
+                                                   no_dictionary):
+    (ears_home / "config.toml").write_text('names = ["Qin"]\nproviders = ["whisper_local"]\n')
+
+    async def fake(texts):
+        return ["qin se poochho" for _ in texts], [True] * len(texts)
+
+    monkeypatch.setattr(romanize, "romanize_each", fake)
+    mic = _wav(tmp_path / "mic.wav", ["hi", 1.0])
+    make = Maker(whisper_local=_local((HI, "hi")))
+    assert await _run(session, _capture(mic), make) == 0
+    (line,) = events.latest(session)
+    assert line.text == "Qin se poochho" and line.fixes == [{"from": "qin", "to": "Qin"}]
+
+
+async def test_romanized_revision_keeps_the_earlier_fixes(session, tmp_path, ears_home,
+                                                          monkeypatch, no_dictionary):
+    # review I4: a later revision never loses what was heard before a correction
+    (ears_home / "config.toml").write_text('names = ["Qin"]\nproviders = ["whisper_local"]\n')
+
+    async def fake(texts):
+        return ["Qin se poochho" for _ in texts], [True] * len(texts)
+
+    monkeypatch.setattr(romanize, "romanize_each", fake)
+    mic = _wav(tmp_path / "mic.wav", ["hi", 1.0])
+    make = Maker(whisper_local=_local(("qin से पूछो", "hi")))
+    assert await _run(session, _capture(mic), make) == 0
+    (line,) = events.latest(session)
+    assert line.text == "Qin se poochho" and line.fixes == [{"from": "qin", "to": "Qin"}]
+
+
+async def test_cloud_engines_get_the_names_as_keyterms(session, tmp_path, ears_home):
+    (ears_home / "config.toml").write_text('names = ["Qin", "Design Lab"]\n')
+
+    class Keyed(FakeProvider):
+        keyterms: list = []
+
+    mic = _wav(tmp_path / "mic.wav", ["en", 1.0])
+    make = Maker(elevenlabs=lambda: Keyed("elevenlabs", [(EN, "en")]), whisper_local=_local())
+    await _run(session, _capture(mic), make, has_key=lambda n: n == "elevenlabs",
+               ledger=Ledger(path=session.parent / "usage.json", minutes={}))
+    cloud, = make.of("elevenlabs")
+    assert cloud.keyterms == ["Qin", "Design Lab"]
+
+
+async def test_mic_on_this_mac_keeps_the_mic_local(session, tmp_path, ears_home):
+    (ears_home / "config.toml").write_text("mic_local = true\n")
+    mic = _wav(tmp_path / "mic.wav", ["en", 1.0])
+    sysw = _wav(tmp_path / "sys.wav", ["ja", 1.0])
+    make = Maker(elevenlabs=lambda: FakeProvider("elevenlabs", [(JA, "ja")]),
+                 whisper_local=_local((EN, "en")))
+    rc = await _run(session, _capture(mic, sysw), make, has_key=lambda n: n == "elevenlabs",
+                    ledger=Ledger(path=session.parent / "usage.json", minutes={}))
+    assert rc == 0
+    got = {l.speaker: l.provider for l in events.latest(session)}
+    assert got == {"You": "whisper_local", "Others": "elevenlabs"}

@@ -21,7 +21,6 @@ import os
 import re
 import sys
 import time
-from dataclasses import fields
 from pathlib import Path
 
 from ears import events, state
@@ -72,7 +71,6 @@ def _save_cursor(path: Path, offset: int, seen: dict) -> None:
         tmp.unlink(missing_ok=True)
 
 
-_FIELDS = [f.name for f in fields(events.Line)]
 
 
 def _read_new(session: Path, offset: int, seen: dict):
@@ -94,17 +92,8 @@ def _read_new(session: Path, offset: int, seen: dict):
         return offset, seen, []
     best: dict[str, events.Line] = {}
     for row in data[:end].decode("utf-8", errors="replace").split("\n"):
-        try:
-            obj = json.loads(row)
-            if not isinstance(obj, dict):
-                continue
-            line = events.Line(**{n: obj[n] for n in _FIELDS})
-            line.rev = int(line.rev)
-            line.start = float(line.start)
-            line.end = float(line.end)
-            if not isinstance(line.id, str):
-                continue
-        except Exception:
+        line = events.parse_row(row)
+        if line is None:
             continue
         cur = best.get(line.id)
         if cur is None or line.rev >= cur.rev:

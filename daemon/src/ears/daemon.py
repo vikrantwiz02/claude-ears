@@ -52,6 +52,13 @@ pending lines cover only those spans, and gated-off audio is never a gap. The
 engine maps its own audio clock back to session time (the client sends each
 piece with its session time). If the gate cannot load, everything is sent.
 
+Pause (`ears pause`, state.json `paused`, applied on SIGUSR1 or the next ticker round):
+incoming audio is replaced by silence before anything else sees it, so the FLAC files
+and session time keep their length but hold none of it; cloud engines get nothing for
+the paused spans (they are cut out, like gated-off audio), the local engine gets the
+silence, which it never transcribes. A `— paused HH:MM:SS–HH:MM:SS —` marker line
+(speaker "ears") goes to live.jsonl and status.json says `paused`.
+
 Speaker labels: `Others-N` is keyed by (engine instance, provider speaker id),
 because a new cloud session numbers its speakers afresh. So after a failover
 or reconnect the same person can get a new N.
@@ -69,7 +76,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from ears import config, events, frames, questions, romanize, state, transcript, vad
+from ears import config, events, frames, names, questions, romanize, state, transcript, vad
 from ears.audio_store import RATE, AudioStore
 from ears.credit import Ledger
 from ears.events import Line
@@ -197,7 +204,7 @@ class _Daemon:
         self.tasks: list[asyncio.Task] = []
         self.closed: list[LiveProvider] = []  # engines already closed (by identity)
         self.t0 = 0.0
-        self._signals: list[int] = []
+        self._signals: list[tuple[int, object]] = []
         self._caplog = None
         self._loghandler: logging.Handler | None = None
         self._store_failed = False
@@ -205,6 +212,12 @@ class _Daemon:
         self.capture_warning: str | None = None
         self.speech_only = True  # config cloud_speech_only
         self.gate_warned = False
+        self.paused = False
+        self.paused_at: float | None = None  # state.json's paused_at while paused
+        self.mic_local = False  # config mic_local: the mic never goes to a cloud engine
+        self.spellings: list[str] = []  # config names: finals are corrected toward these
+        self.paused_spans: dict[int, list[list[float]]] = {}  # source -> paused session spans
+        self.pause_mark: Line | None = None
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -243,6 +256,8 @@ class _Daemon:
         self.names = list(cfg.providers)
         self.hints = list(cfg.languages)
         self.speech_only = bool(cfg.cloud_speech_only)
+        self.mic_local = bool(cfg.mic_local)
+        self.spellings = names.clean_names(cfg.names)
         if self.ledger is None:
             try:
                 self.ledger = Ledger()
@@ -252,12 +267,17 @@ class _Daemon:
         self.store = AudioStore(self.session)
         self._caplog = open(self.session / "capture.log", "ab")
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig, handler in ((signal.SIGTERM, self.stop.set), (signal.SIGINT, self.stop.set),
+                             (signal.SIGUSR1, self._reload)):
             try:
-                loop.add_signal_handler(sig, self.stop.set)
-                self._signals.append(sig)
+                before = signal.getsignal(sig)
+                loop.add_signal_handler(sig, handler)
+                self._signals.append((sig, before))
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
+        if any(sig == signal.SIGUSR1 for sig, _ in self._signals):
+            self._announce("pause")
+        self._reload()
         log.info("recording %s mode=%s local_only=%s", self.session, self.mode, self.local_only)
 
     def _fix_partial_line(self) -> None:
@@ -296,15 +316,20 @@ class _Daemon:
             t.cancel()
         await asyncio.gather(*leftovers, return_exceptions=True)
         self._mark_uncovered()
-        for step in (self._romanize_fallback, self._close_dropped, self._close_ledger, self._close_store,
+        for step in (self._romanize_fallback, self._close_dropped, self._close_pause,
+                     self._close_ledger, self._close_store,
                      self._write_transcript, self._write_status, self._mark_stopped):
             try:
                 step()
             except Exception:
                 log.exception("shutdown step %s failed", step.__name__)
         loop = asyncio.get_running_loop()
-        for sig in self._signals:
+        for sig, before in self._signals:
             loop.remove_signal_handler(sig)
+            try:  # back as it was (SIG_IGN for SIGUSR1 in a real daemon), not the default
+                signal.signal(sig, before if before is not None else signal.SIG_DFL)
+            except (ValueError, OSError, TypeError):
+                pass
         if self._caplog is not None:
             self._caplog.close()
         log.info("stopped%s", f": {self.error}" if self.error else "")
@@ -548,6 +573,15 @@ class _Daemon:
             n -= k
 
     def _ingest(self, src: int, pcm: bytes) -> None:
+        if self.paused:  # nothing of the paused audio is kept, sent or transcribed
+            a = self.samples.get(src, 0) / RATE
+            b = a + len(pcm) // 2 / RATE
+            spans = self.paused_spans.setdefault(src, [])
+            if spans and abs(spans[-1][1] - a) < 1e-6:
+                spans[-1][1] = b
+            else:
+                spans.append([a, b])
+            pcm = bytes(len(pcm))
         try:
             self.store.write(src, pcm)
         except Exception as e:
@@ -563,6 +597,135 @@ class _Daemon:
         if not s.woken:
             s.woken = True
             s.q.put_nowait(("audio",))
+
+    # --- pause -----------------------------------------------------------------
+
+    def _restore_pause(self) -> None:
+        """Write this recording's pause switch and features back into a state.json that
+        a writer without them (an older ears) rewrote."""
+        me = self.session.resolve()
+        has_handler = any(sig == signal.SIGUSR1 for sig, _ in self._signals)
+
+        def put(s: state.State):
+            try:
+                if Path(s.session).resolve() != me or s.features is not None:
+                    return None
+            except OSError:
+                return None
+            s.paused = self.paused
+            s.paused_at = (self.paused_at or time.time()) if self.paused else None
+            s.features = ["pause"] if has_handler else []
+            return s
+
+        state.update(put)
+
+    def _announce(self, feature: str) -> None:
+        """Note in state.json (this recording's only) that the daemon can now do this."""
+        me = self.session.resolve()
+
+        def add(s: state.State):
+            try:
+                if Path(s.session).resolve() != me:
+                    return None
+            except OSError:
+                return None
+            s.features = sorted(set(s.features or []) | {feature})
+            return s
+
+        try:
+            state.update(add)
+        except Exception:
+            log.exception("could not note the %s feature", feature)
+
+    def _reload(self) -> None:
+        """Apply the pause switch from state.json (this recording's only) and pick up a
+        changed names list."""
+        try:
+            self.spellings = names.clean_names(config.load().names)
+        except Exception:
+            log.exception("could not reload the names list")
+        try:
+            s = state.read()
+            if s is None or Path(s.session).resolve() != self.session.resolve():
+                return
+            if s.features is None:
+                # rewritten by an older ears, which knows nothing of pause: never take
+                # "not paused" from it; put this recording's own switch back instead
+                self._restore_pause()
+                return
+            if "pause" not in s.features and any(
+                    sig == signal.SIGUSR1 for sig, _ in self._signals):
+                self._announce("pause")  # start's state.json write may have come after it
+            if s.paused and s.paused_at is not None:
+                self.paused_at = s.paused_at
+            self._set_paused(bool(s.paused))
+        except Exception:
+            log.exception("could not apply the pause switch")
+
+    def session_time(self) -> float:
+        return max(self.samples.values(), default=0) / RATE
+
+    def _set_paused(self, on: bool) -> None:
+        if on == self.paused:
+            return
+        self.paused = on
+        t = self.session_time()
+        if not on:
+            self.paused_at = None
+        elif self.paused_at is None:
+            self.paused_at = time.time()
+        if on:
+            self.pause_mark = Line(id=f"p-{uuid.uuid4().hex[:8]}", rev=0, start=t, end=t,
+                                   speaker=transcript.MARK_SPEAKER, lang="und",
+                                   text=f"— paused since {transcript._stamp(t)} —",
+                                   status="final", provider="ears")
+            self.append(0, self.pause_mark)
+            log.info("paused at %.1f s", t)
+        else:
+            self._close_pause()
+            log.info("resumed at %.1f s", t)
+        try:
+            self._write_status()
+        except Exception:
+            log.exception("could not write status.json")
+
+    def _close_pause(self) -> None:
+        mark, self.pause_mark = self.pause_mark, None
+        if mark is None:
+            return
+        end = max(self.session_time(), mark.start)
+        self.append(0, replace(mark, rev=mark.rev + 1, end=end,
+                               text=f"— paused {transcript._stamp(mark.start)}–"
+                                    f"{transcript._stamp(end)} —"))
+
+    def unpaused(self, src: int, a: float, b: float) -> list[tuple[float, float]]:
+        """[a, b) without the spans that were paused."""
+        out = [(a, b)]
+        for pa, pb in self.paused_spans.get(src, ()):
+            nxt = []
+            for x, y in out:
+                if pb <= x or pa >= y:
+                    nxt.append((x, y))
+                    continue
+                if pa > x:
+                    nxt.append((x, pa))
+                if pb < y:
+                    nxt.append((pb, y))
+            out = nxt
+        return [(x, y) for x, y in out if y - x > 1e-6]
+
+    def cut_paused(self, src: int, parts: list[tuple[float, bytes]]) -> list[tuple[float, bytes]]:
+        """Audio pieces without their paused stretches (for cloud engines)."""
+        if not self.paused_spans.get(src):
+            return parts
+        out = []
+        for t, pcm in parts:
+            for a, b in self.unpaused(src, t, t + len(pcm) / 2 / RATE):
+                i = int(round((a - t) * RATE)) * 2
+                j = min(len(pcm), int(round((b - t) * RATE)) * 2)
+                if j > i:
+                    out.append((t + i / 2 / RATE, pcm[i:j]))
+        return out
 
     # --- lines ---------------------------------------------------------------
 
@@ -597,6 +760,17 @@ class _Daemon:
         written with full-width punctuation)."""
         text = questions.normalize_punct(questions.strip_stray_marks(text))
         return text, questions.fix_lang(text, lang, self.hints)
+
+    def fix_names(self, text: str, lang: str) -> tuple[str, list[dict] | None]:
+        """Text corrected toward the names list, and the corrections (None if none)."""
+        if not self.spellings or not text:
+            return text, None
+        try:
+            text, fixes = names.correct(text, lang, self.spellings)
+        except Exception:
+            log.exception("names correction failed")
+            return text, None
+        return text, fixes or None
 
     def add_pending(self, src: int, line: Line) -> None:
         self.pending[line.id] = (src, line)
@@ -637,7 +811,9 @@ class _Daemon:
             log.warning("romanization failed (%s); using the fallback", e)
             out, oks = [romanize.fallback(l.text) for l in batch], [False] * len(batch)
         for line, text, ok in zip(batch, out, oks):
-            new = replace(line, rev=line.rev + 1, text=text,
+            text, fixes = self.fix_names(text, line.lang)
+            fixes = _merge_fixes(line.fixes, fixes)  # what was heard before stays on record
+            new = replace(line, rev=line.rev + 1, text=text, fixes=fixes,
                           status="final" if ok else "uncorrected")
             try:
                 events.append(self.session, new)
@@ -650,6 +826,7 @@ class _Daemon:
         while True:
             await asyncio.sleep(RETRY_S)
             try:
+                self._reload()
                 for s in self.sources.values():
                     if not s.ticked:
                         s.ticked = True
@@ -712,8 +889,10 @@ class _Daemon:
                 return
             self.pending.pop(line_id, None)
             text, lang = self.clean(" ".join(texts), lang or line.lang)
+            text, fixes = self.fix_names(text, lang)
             self.append(src, replace(  # text "" = no speech; transcript.md skips it
                 line, rev=line.rev + 1, text=text, lang=lang, status="final", provider=LOCAL,
+                fixes=fixes,
             ))
 
     async def _speech(self, pcm: bytes, start: float) -> list[bytes]:
@@ -764,6 +943,7 @@ class _Daemon:
             "warnings": warnings,
             "error": self.error,
             "stopped": self.stop.is_set(),
+            "paused": self.paused,
         }
         path = self.session / "status.json"
         tmp = path.with_name(f".status.json.{os.getpid()}.{uuid.uuid4().hex}.tmp")
@@ -811,7 +991,8 @@ class _Source:
         self.woken = False
         self.ticked = False
         self.task: asyncio.Task | None = None
-        self.chain = EngineChain(d.names, d.local_only, self._make, d.ledger, d.has_key, d.clock)
+        self.local_only = d.local_only or (idx == 0 and d.mic_local)
+        self.chain = EngineChain(d.names, self.local_only, self._make, d.ledger, d.has_key, d.clock)
         self.held: LiveProvider | None = None
         self.engine: str | None = None  # name of the engine in use (kept after stop)
         self.reader: asyncio.Task | None = None
@@ -834,6 +1015,8 @@ class _Source:
         inst = self.d.make(name)
         if self.idx == 1 and hasattr(inst, "diarize") and not self.diarize_off:
             inst.diarize = True
+        if hasattr(inst, "keyterms") and self.d.spellings:
+            inst.keyterms = list(self.d.spellings)
         return inst
 
     def _diarize_refused(self, inst: LiveProvider, err: ProviderError) -> None:
@@ -924,7 +1107,7 @@ class _Source:
         """Load the speech gate once, if a cloud engine may get this source's audio."""
         self.gate_tried = True
         d = self.d
-        if not d.speech_only or d.local_only or not any(n != LOCAL for n in d.names):
+        if not d.speech_only or self.local_only or not any(n != LOCAL for n in d.names):
             return
         try:
             self.gate = await asyncio.to_thread(_new_gate)
@@ -968,6 +1151,8 @@ class _Source:
                     todo = [(t, piece)]
                 else:  # after a failover the replay has sent everything before t
                     todo = _clip(parts, max(t, self.floor) if retry else self.floor)
+                if inst.name != LOCAL:
+                    todo = self.d.cut_paused(self.idx, todo)
                 sent = 0
                 try:
                     for pt, pcm in todo:
@@ -995,7 +1180,9 @@ class _Source:
             log.exception("source %s: delivering audio failed", SOURCE_NAMES[self.idx])
         finally:
             try:
-                if not accounted:
+                if not accounted and not self.d.unpaused(self.idx, t, end):
+                    pass  # paused: there is nothing to transcribe later either
+                elif not accounted:
                     if parts is not None:  # no engine: only what the gate passed is pending
                         self._gap_spans([(pt, pt + len(pcm) / 2 / RATE)
                                          for pt, pcm in _clip(parts, self.floor)])
@@ -1011,6 +1198,8 @@ class _Source:
             spans = self.gate.passed(start, end)
         else:
             spans = [(start, end)]
+        if inst.name != LOCAL:
+            spans = [p for a, b in spans for p in self.d.unpaused(self.idx, a, b)]
         for a, b in spans:
             if not await self._send_one_span(inst, a, b):
                 return False
@@ -1164,11 +1353,12 @@ class _Source:
         self.final_from = inst
         self.covered = max(self.covered, f.end)
         text, lang = self.d.clean(" ".join(str(f.text).split()), f.lang or "und")
+        text, fixes = self.d.fix_names(text, lang)
         if text:
             self.d.append(self.idx, Line(
                 id=self.d.new_id(self.idx), rev=0, start=f.start, end=f.end,
                 speaker=self.d.speaker(self.idx, inst, f.speaker), lang=lang,
-                text=text, status="live", provider=inst.name,
+                text=text, status="live", provider=inst.name, fixes=fixes,
             ))
         if inst.name == LOCAL and self.chain.degraded:
             self.chain.mark_local_ok()
@@ -1314,3 +1504,12 @@ class _Source:
             if speech:
                 self._pending_line(a, b)
         self.covered = max(self.covered, end)
+
+
+def _merge_fixes(old: list[dict] | None, new: list[dict] | None) -> list[dict] | None:
+    """Earlier corrections of a line, then the new ones (no repeats)."""
+    out: list[dict] = []
+    for f in (old or []) + (new or []):
+        if f not in out:
+            out.append(f)
+    return out or None

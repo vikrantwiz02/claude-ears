@@ -27,6 +27,12 @@ jobs:
           swiftc capture/Frame.swift capture/Resample.swift capture/tests/main.swift -o "$RUNNER_TEMP/ears-selftest"
           "$RUNNER_TEMP/ears-selftest"
 
+      - name: Build ears.app (ad-hoc signed, no signing identity)
+        run: app/build.sh "$RUNNER_TEMP/ears.app"
+
+      - name: App self-test (client against the mock API)
+        run: app/tests/run.sh
+
       - name: Python tests
         working-directory: daemon
         env:

@@ -31,6 +31,7 @@ Then, in Claude Code, run `/listen setup`. It checks your Mac, builds the audio 
 | `/listen stop` | Stop and print the transcript path |
 | `/listen attach` | Let this Claude Code session read the transcript too |
 | `/listen live on` or `/listen live off` | Switch live answers for this recording (see Live answers) |
+| `/listen app` | Open the ears app: a floating panel and a menu-bar item for meetings (see The ears app) |
 | `/listen setup --ack-consent` | Stop showing the consent notice (see Consent) |
 | `/listen setup --local-default on` (or `off`) | Make local-only recording the default |
 
@@ -83,6 +84,32 @@ In ordinary Claude Code windows (started without the channel flag) the ears serv
 
 **Where it works.** Tested in Claude Code in a terminal. VS Code and other editor integrations are unverified. Channels only work in interactive sessions (not with `claude -p`).
 
+## The ears app
+
+A Mac app that replaces the terminal during a meeting: a floating panel over your meeting with the transcript and suggested answers, and a dot in the menu bar with the controls. `/listen app` builds it into `~/Applications/ears.app` the first time (about a minute; it needs the Xcode Command Line Tools) and opens it. After a plugin update, `/listen app` builds it again.
+
+**Where answers come from.** The app is a window onto ears, nothing more. Recording, transcription and suggested answers work exactly as in the terminal: answers still come from the Claude Code meeting window (see Live answers), on your Claude Code login and plan. The app has no API key and never calls Claude itself. Without a meeting window you still get the transcript, to-dos and talk time in the app, but no suggested answers.
+
+**The panel.** Five tabs, as in a meeting:
+
+- **Brief**: talking points for the meeting, built from your project folder, past chats and GitHub (read-only) when you press Build brief; points you have covered are struck through, and a nudge appears near the end if one is left. Also your open work and talk time per speaker.
+- **Live**: the latest question with its suggested answer, the sources it used (press "why" for the detail), a confidence level, Copy, More detail or Shorter, the answer in English, Japanese or Hindi, Pin (new questions then wait under "Also asked"), and 👍/👎, which are kept on your Mac only. Below it, the last lines of the transcript, with translations of Hindi and Japanese lines.
+- **Answers**: every answer of this meeting.
+- **To-dos**: what people agreed to do. For yours, "Create GitHub issue" opens a prefilled new-issue page of the project's GitHub repo and "Add reminder" copies the text and opens Reminders; for other people's, "Draft Slack follow-up" copies a message and opens Slack. Nothing is created or sent until you finish it in that app.
+- **Transcript**: the whole meeting, searchable. Names corrected from your names list are underlined; hover to see what was heard.
+
+The ask box sends your typed question (or a chip: "Recap the last 5 minutes", "What did I agree to?") to the meeting window; the reply appears under the Live card. A banner tells you when someone asks you a question by name.
+
+**Shortcuts** (they work in any app): ⌥⌘P pause or resume, ⌥⌘S stop and show the summary, ⌥⌘E show or hide the panel, ⌥⌘C compact strip under the camera, ⌥⌘A ask about the meeting. ⌘, opens Settings while the panel is in front.
+
+**At the end.** Stop (in the menu, with ⌥⌘S, or with `/listen stop`) opens the summary: decisions, open questions, to-dos and a follow-up draft. Copy, "Open in Slack as draft" (copies the text and opens Slack), "Save to Notion" (copies the summary as Markdown and opens Notion, where you paste it) and "Open as Markdown" (`summary.md` in the session folder). Nothing is posted anywhere.
+
+**Settings.** When to answer, answer length and language, speed or depth, the project folder, past chats, past meetings, GitHub, your names list, hiding from screen sharing, sending only speech and keeping your mic on this Mac. They are saved in `~/.claude-ears/config.toml` and apply to the next answer.
+
+**Screen sharing.** The panel, Settings and the summary ask macOS to leave them out of screen capture ("Hide from screen sharing", on by default; the shield in the panel header shows it). Whether a meeting app respects that depends on how it captures the screen, and some capture methods on recent macOS versions may still show the panel. Before a meeting, turn on "Preview what others see" in the menu: it shows the screen as a screen-sharing app would capture it (it needs Screen Recording permission for ears.app, which macOS asks for the first time). Sharing a single window instead of the whole screen is still the safest choice.
+
+**How it talks to ears.** The app starts `ears api`, a small local server on 127.0.0.1 with a random port and a token in `~/.claude-ears/api.json` (readable only by you), and it stops 60 seconds after the app quits. Nothing in it listens on the network.
+
 ## Permissions
 
 macOS asks for two permissions the first time:
@@ -91,6 +118,8 @@ macOS asks for two permissions the first time:
 - **Screen & System Audio Recording**, to capture what your Mac plays. No video is recorded.
 
 Allow them for the app you run Claude Code from (Terminal, iTerm, VS Code and so on). `/listen` prints the name of the app to allow if a permission is missing. Change them in System Settings > Privacy & Security, then run `/listen` again.
+
+The ears app needs no permission for the panel itself. Only "Preview what others see" needs Screen Recording for ears.app. ears.app is signed on your Mac when it is built, so after a rebuild macOS may ask again.
 
 ## What audio goes where
 
@@ -131,6 +160,7 @@ Run `/listen stop` first, so no recorder is left running. Then:
 claude plugin uninstall ears@ears
 rm -rf ~/.claude-ears
 security delete-generic-password -s claude-ears -a elevenlabs
+rm -rf ~/Applications/ears.app
 ```
 
 The last line deletes the stored key from the Keychain. If nothing else uses it, `brew uninstall whisper-cpp` removes local Whisper too. Also remove the app's Microphone and Screen Recording permissions in System Settings if you wish.
@@ -140,6 +170,9 @@ The last line deletes the stored key from the Keychain. If nothing else uses it,
 ```
 capture/build.sh /tmp/ears-capture
 cd daemon && uv run pytest -m "not live and not claude and not whisper"
+app/build.sh /tmp/ears.app      # the app (default output: ~/Applications/ears.app)
+app/tests/run.sh                # its tests, including the client against a mock API
+app/dev/run.sh                  # the app against the mock API and a scripted meeting
 ```
 
 MIT licensed.

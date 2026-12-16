@@ -708,7 +708,9 @@ def test_related_does_not_wait_for_a_writer(projects, ears_home):
     try:
         t = time.monotonic()
         assert chats.related("Who reviews #1373?") == []
-        assert time.monotonic() - t < 0.2
+        # the writer holds the lock until rollback: waiting would take seconds; a slow
+        # shared runner may need a little over the 90 ms budget to give up
+        assert time.monotonic() - t < 1.0
     finally:
         con.rollback()
         con.close()

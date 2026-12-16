@@ -70,7 +70,19 @@ final class AppModel {
     var reply: AskReply?
     var transcriptQuery = ""
     var briefBuilding = false
+    /// Why the last brief build failed (shown in the Brief tab).
+    var briefError: String?
     var summaryRequested = false
+    /// Why the summary is not coming (nothing was said, an error, or a timeout).
+    var summaryError: String?
+    /// The Stop confirmation ("Stop recording and save?") is showing.
+    var confirmingStop = false
+    /// POST /stop is in flight: "Saving the transcript…", Stop disabled.
+    var stopping = false
+    /// A server sentence that should stay until dismissed (it may hold a command to copy).
+    var errorText: String?
+    /// Global shortcuts that could not be registered (shown in Settings).
+    var hotKeyFailures: [String] = []
     var previewOn = false
     var panelVisible = true
 
@@ -110,6 +122,8 @@ final class AppModel {
     @ObservationIgnored private var clockTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var alertTask: Task<Void, Never>?
+    @ObservationIgnored private var briefTask: Task<Void, Never>?
+    @ObservationIgnored private var summaryTask: Task<Void, Never>?
     @ObservationIgnored let home: URL
 
     init() {
@@ -150,11 +164,18 @@ final class AppModel {
         case .connected(let c, let snap):
             client = c
             let sessionChanged = snap.status.session != meeting.status.session
+            let stoppedWhileAway = !sessionChanged && meeting.status.recording && !snap.status.recording
             meeting.apply(snapshot: snap)
             statusAt = Date()
             connection = .connected
-            if hideFromSharing != snap.settings.hideFromSharing { hideFromSharing = snap.settings.hideFromSharing }
+            // This Mac's hide setting wins: push it, never adopt the server's value.
+            if let push = SharingSync.onConnect(local: hideFromSharing, server: snap.settings.hideFromSharing) {
+                meeting.settings.hideFromSharing = push
+                Task { @MainActor in _ = try? await c.updateSettings(["hide_from_sharing": .bool(push)]) }
+            }
             if sessionChanged { focus.reset(); reply = nil }
+            // The recording stopped while the app was disconnected: show its summary.
+            if stoppedWhileAway && snap.status.session != nil && !summaryRequested { requestSummary() }
             if focus.current == nil, let last = meeting.answers.last(where: { $0.isMeetingAnswer && $0.variantOf == nil }) {
                 focus.receive(last)
             }
@@ -198,16 +219,24 @@ final class AppModel {
             }
         case .started:
             focus.reset(); reply = nil; nudgeDismissed = nil; summaryRequested = false
-            feedback = [:]; animate = []; alerted = []
+            feedback = [:]; animate = []; alerted = []; summaryError = nil; confirmingStop = false
         case .briefUpdated:
-            briefBuilding = false
+            briefBuilding = false; briefError = nil; briefTask?.cancel()
         case .error(let text):
-            briefBuilding = false
-            show(text)
+            if briefBuilding {
+                // Errors while a brief builds are about the brief (the server says nothing else then).
+                briefBuilding = false; briefTask?.cancel(); briefError = text
+            } else if summaryRequested && meeting.summary == nil && summaryError == nil {
+                summaryTask?.cancel(); summaryError = text
+            } else {
+                fail(text)
+            }
+        case .summaryReady:
+            summaryTask?.cancel(); summaryError = nil
         case .stopped:
             // Stopped here or elsewhere (for example /listen stop): show the summary.
             if !summaryRequested { requestSummary() }
-        case .summaryReady, .nudged, .newLine, .none:
+        case .nudged, .newLine, .none:
             break
         }
     }
@@ -221,9 +250,12 @@ final class AppModel {
 
     /// The text shown for the Live card: the original or the chosen rewrite.
     func displayed(_ a: Answer) -> (text: String, eid: String, thinking: Bool, failed: Bool) {
-        guard let want = focus.display else { return (a.say, a.eid, a.isThinking, a.state == "failed") }
+        // A failed answer's `say` is the reason it failed, not text to copy.
+        guard let want = focus.display else {
+            return (a.state == "failed" ? "" : a.say, a.eid, a.isThinking, a.state == "failed")
+        }
         guard let v = meeting.variant(of: a.eid, want: want) else { return ("", a.eid, true, false) }
-        return (v.say, v.eid, v.isThinking, v.state == "failed")
+        return (v.state == "failed" ? "" : v.say, v.eid, v.isThinking, v.state == "failed")
     }
 
     func originalLanguage(_ a: Answer) -> String {
@@ -248,10 +280,17 @@ final class AppModel {
         let t = Toast(text: text)
         toast = t
         toastTask?.cancel()
+        // Long enough to read: 2.2 s plus about 50 ms a character, up to 7 s.
+        let seconds = min(7, 2.2 + Double(max(0, text.count - 20)) * 0.05)
         toastTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             if self?.toast?.id == t.id { self?.toast = nil }
         }
+    }
+
+    /// A failure the user must be able to read and copy: a banner in the panel until dismissed.
+    func fail(_ text: String) {
+        errorText = text
     }
 
     private func flashAlert() {
@@ -272,7 +311,7 @@ final class AppModel {
         }
         Task { @MainActor in
             do { try await body(client) } catch {
-                show("\(error)")
+                fail("\(error)")
                 failed?()
             }
         }
@@ -297,12 +336,28 @@ final class AppModel {
         }
     }
 
+    /// Stop asks first ("Stop recording and save?"); nothing stops a recording in one press.
+    func requestStop() {
+        guard isRecording else { stopAndSummarize(); return }
+        guard !stopping else { return }
+        confirmingStop = true
+    }
+
     /// Stop and show the summary (or show the summary of a meeting that already stopped).
     func stopAndSummarize() {
+        confirmingStop = false
         if isRecording {
-            call { c in
-                try await c.stop()
-                if !self.summaryRequested { self.requestSummary() }
+            guard !stopping else { return }
+            guard let client else { fail("ears is not connected yet."); return }
+            stopping = true
+            Task { @MainActor in
+                defer { self.stopping = false }
+                do {
+                    try await client.stop()
+                    if !self.summaryRequested { self.requestSummary() }
+                } catch {
+                    self.fail("\(error)")
+                }
             }
         } else if status.session != nil {
             requestSummary()
@@ -311,12 +366,34 @@ final class AppModel {
         }
     }
 
+    /// Opens the summary sheet and asks for the summary. Gives up with a reason when
+    /// nothing was said, on an error, or after 3 minutes; "Try again" calls this again.
     func requestSummary() {
         summaryRequested = true
+        summaryError = nil
         hooks.openSummary()
         guard meeting.summary == nil else { return }
-        call { c in
-            if let s = try await c.summary() { self.meeting.summary = s }
+        if !meeting.lines.contains(where: { !$0.isMarker }) {
+            summaryError = "No summary (nothing was said)."
+            return
+        }
+        summaryTask?.cancel()
+        summaryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000_000)
+            guard let self, !Task.isCancelled, self.meeting.summary == nil, self.summaryError == nil else { return }
+            self.summaryError = "The summary is taking too long."
+        }
+        guard let client else { summaryError = "ears is not connected yet."; return }
+        Task { @MainActor in
+            do {
+                if let s = try await client.summary() {
+                    self.meeting.summary = s
+                    self.summaryTask?.cancel()
+                }
+            } catch {
+                self.summaryTask?.cancel()
+                if self.meeting.summary == nil { self.summaryError = "\(error)" }
+            }
         }
     }
 
@@ -431,6 +508,9 @@ final class AppModel {
 
     // MARK: To-dos, brief, settings
 
+    /// Only to-dos the server knows can be ticked (the summary may list new ones).
+    func canTick(_ id: String) -> Bool { meeting.todos.contains { $0.id == id } }
+
     func setTodo(_ id: String, done: Bool) {
         guard let i = meeting.todos.firstIndex(where: { $0.id == id }) else { return }
         meeting.todos[i].done = done
@@ -441,11 +521,23 @@ final class AppModel {
 
     func buildBrief() {
         briefBuilding = true
-        call({ c in
-            try await c.buildBrief()
-            try? await Task.sleep(nanoseconds: 180_000_000_000)
-            self.briefBuilding = false
-        }, failed: { self.briefBuilding = false })
+        briefError = nil
+        briefTask?.cancel()
+        guard let client else { briefBuilding = false; briefError = "ears is not connected yet."; return }
+        briefTask = Task { @MainActor [weak self] in
+            do {
+                try await client.buildBrief()
+                try await Task.sleep(nanoseconds: 180_000_000_000)
+                self?.briefBuilding = false
+                self?.briefError = "The brief is taking too long. Try again."
+            } catch is CancellationError {
+                // a newer build or its result took over
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.briefBuilding = false
+                self?.briefError = "\(error)"
+            }
+        }
     }
 
     /// Optimistic settings change: applied locally, then saved; reverted if refused.

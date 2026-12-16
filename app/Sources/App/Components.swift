@@ -44,7 +44,7 @@ struct IconButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(help)
+        // No tooltip: tooltips are system windows outside "Hide from screen sharing" control.
         .accessibilityLabel(help)
         .onHover { hover = $0 }
     }
@@ -145,7 +145,7 @@ struct FlowLayout: Layout {
         let width = proposal.width ?? .infinity
         var x: CGFloat = 0, y: CGFloat = 0, lineH: CGFloat = 0, maxX: CGFloat = 0
         for s in subviews {
-            let sz = s.sizeThatFits(.unspecified)
+            let sz = Self.size(s, maxWidth: width)
             if x > 0 && x + sz.width > width { x = 0; y += lineH + lineSpacing; lineH = 0 }
             x += sz.width + spacing
             maxX = max(maxX, x - spacing)
@@ -154,10 +154,18 @@ struct FlowLayout: Layout {
         return CGSize(width: min(maxX, width), height: y + lineH)
     }
 
+    /// Natural size, or wrapped to the row width when an item (a long source label) is wider.
+    static func size(_ s: LayoutSubview, maxWidth: CGFloat) -> CGSize {
+        let natural = s.sizeThatFits(.unspecified)
+        guard maxWidth.isFinite, natural.width > maxWidth else { return natural }
+        let wrapped = s.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+        return CGSize(width: min(wrapped.width, maxWidth), height: wrapped.height)
+    }
+
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         var x = bounds.minX, y = bounds.minY, lineH: CGFloat = 0
         for s in subviews {
-            let sz = s.sizeThatFits(.unspecified)
+            let sz = Self.size(s, maxWidth: bounds.width)
             if x > bounds.minX && x + sz.width > bounds.maxX { x = bounds.minX; y += lineH + lineSpacing; lineH = 0 }
             s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(sz))
             x += sz.width + spacing

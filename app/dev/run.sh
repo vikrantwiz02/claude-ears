@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs ears.app against the mock API, end to end, without the plugin or a real recording.
-#   app/dev/run.sh [--speed N]        (EARS_DEV_OPEN=settings|summary|preview opens a sheet at launch)
+#   app/dev/run.sh [--speed N]        (EARS_DEV_OPEN=settings,summary,preview,menu,stop opens windows at launch)
 # Builds the app into a temporary folder, starts app/dev/mock_api.py with a scripted
 # stand-up in a temporary ears home, and opens the app pointed at it. Ctrl-C stops both.
 set -euo pipefail

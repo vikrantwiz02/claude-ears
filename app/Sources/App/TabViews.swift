@@ -36,6 +36,9 @@ struct BriefView: View {
                 if model.briefBuilding {
                     ProgressView().controlSize(.small)
                     Text("Building the brief…").font(Fonts.ui(12)).foregroundStyle(p.mute)
+                } else if let e = model.briefError {
+                    Text(e).font(Fonts.ui(12)).foregroundStyle(p.recText)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 } else if let b = model.meeting.brief, b.builtAt > 0 {
                     Text("Built \(Date(timeIntervalSince1970: b.builtAt).formatted(date: .omitted, time: .shortened))")
                         .font(Fonts.ui(12)).foregroundStyle(p.mute)
@@ -106,6 +109,7 @@ struct AnswersView: View {
                          + Text(" · \(Format.clock(a.t)) · \(a.question)").foregroundColor(p.mute))
                             .font(Fonts.ui(12.5))
                             .fixedSize(horizontal: false, vertical: true)
+                            .padding(.trailing, 52)  // room for Copy
                         Text("💬 \(a.say)").font(Fonts.display(14)).foregroundStyle(p.ink)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
@@ -118,8 +122,12 @@ struct AnswersView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 12).fill(p.fill(0.07)))
                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(p.edge2, lineWidth: 1))
-                    .contextMenu {
-                        Button("Copy answer") { model.copy(a.say); model.show("Answer copied") }
+                    // In-panel Copy instead of a context menu (menus are separate windows).
+                    .overlay(alignment: .topTrailing) {
+                        Button("Copy") { model.copy(a.say); model.show("Answer copied") }
+                            .buttonStyle(PillButtonStyle())
+                            .padding(6)
+                            .accessibilityLabel("Copy answer")
                     }
                 }
             }
@@ -135,9 +143,14 @@ struct TodoRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Toggle("", isOn: Binding(get: { todo.done }, set: { model.setTodo(todo.id, done: $0) }))
-                .toggleStyle(.checkbox).labelsHidden().tint(p.live)
-                .accessibilityLabel("Done: \(todo.text)")
+            if model.canTick(todo.id) {
+                Toggle("", isOn: Binding(get: { todo.done }, set: { model.setTodo(todo.id, done: $0) }))
+                    .toggleStyle(.checkbox).labelsHidden().tint(p.live)
+                    .accessibilityLabel("Done: \(todo.text)")
+            } else {
+                // Only in the summary: the server cannot tick it, so it is read-only.
+                Text("•").font(Fonts.ui(13.5)).foregroundStyle(p.mute).frame(width: 14)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(todo.text).font(Fonts.ui(13.5))
                     .foregroundStyle(todo.done ? p.mute : p.ink).strikethrough(todo.done)
@@ -214,7 +227,7 @@ struct TranscriptView: View {
                 Color.clear.frame(height: 1).id("transcript-end")
             }
         }
-        .onChange(of: model.meeting.lines.count) { _, _ in
+        .onChange(of: model.meeting.lines.last?.id) { _, _ in
             if q.trimmingCharacters(in: .whitespaces).isEmpty { proxy.scrollTo("transcript-end", anchor: .bottom) }
         }
         .onAppear { proxy.scrollTo("transcript-end", anchor: .bottom) }

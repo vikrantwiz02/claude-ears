@@ -128,7 +128,9 @@ struct NowCard: View {
                 } else if a.state == "skipped" && model.focus.display == nil {
                     Text("No answer needed (small talk).").font(Fonts.ui(14)).foregroundStyle(p.mute)
                 } else if shown.failed || (a.state == "failed" && model.focus.display == nil) {
-                    Text("No answer this time. The meeting window may be busy or closed.").font(Fonts.ui(14)).foregroundStyle(p.mute)
+                    // A dropped question or rewrite says why (contract v1.1).
+                    Text(model.meeting.answer(shown.eid)?.failureReason ?? "No answer this time. The meeting window may be busy or closed.")
+                        .font(Fonts.ui(14)).foregroundStyle(p.mute).fixedSize(horizontal: false, vertical: true)
                 } else {
                     RevealText(text: shown.text, animate: model.animate.contains(shown.eid),
                                font: Fonts.display(compact ? 16 : 17), color: p.ink) {
@@ -196,12 +198,12 @@ struct NowCard: View {
             if !compact {
                 Button(model.focus.pinned ? "Pinned" : "Pin") { model.togglePin() }
                     .buttonStyle(PillButtonStyle(pressed: model.focus.pinned))
-                    .help("Pin to keep it on screen")
+                    .accessibilityLabel(model.focus.pinned ? "Pinned: new questions wait below" : "Pin to keep it on screen")
                 Button("👍") { model.rate(a.eid, good: true) }
-                    .buttonStyle(PillButtonStyle(pressed: model.feedback[a.eid] == true)).help("Good answer")
+                    .buttonStyle(PillButtonStyle(pressed: model.feedback[a.eid] == true))
                     .accessibilityLabel("Good answer")
                 Button("👎") { model.rate(a.eid, good: false) }
-                    .buttonStyle(PillButtonStyle(pressed: model.feedback[a.eid] == false)).help("Bad answer")
+                    .buttonStyle(PillButtonStyle(pressed: model.feedback[a.eid] == false))
                     .accessibilityLabel("Bad answer")
             }
         }
@@ -248,7 +250,8 @@ struct ReplyCard: View {
                             .font(Fonts.ui(11.5)).foregroundStyle(p.link)
                     }
                 } else {
-                    Text("No answer this time. The meeting window may be busy or closed.").font(Fonts.ui(13.5)).foregroundStyle(p.mute)
+                    Text(a.failureReason ?? "No answer this time. The meeting window may be busy or closed.")
+                        .font(Fonts.ui(13.5)).foregroundStyle(p.mute).fixedSize(horizontal: false, vertical: true)
                 }
             } else {
                 Caret()
@@ -269,6 +272,9 @@ struct LineRow: View {
     var showTr: Bool
     var order: [String]
     @Environment(\.palette) private var p
+    /// The "corrected from your names list" note, shown inline (no tooltip: tooltips are
+    /// system windows that screen sharing would show).
+    @State private var showFix = false
 
     var body: some View {
         if line.isMarker { marker } else { speech }
@@ -295,16 +301,29 @@ struct LineRow: View {
                 if showTr, let tr = line.tr, !tr.isEmpty {
                     Text(highlighted(tr, base: p.mute)).font(Fonts.ui(12)).fixedSize(horizontal: false, vertical: true)
                 }
+                if showFix && !line.fixes.isEmpty {
+                    Text(Format.fixHelp(line.fixes)).font(Fonts.ui(11.5)).foregroundStyle(p.live)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .opacity(line.isFinal ? 1 : 0.6)
             Spacer(minLength: 0)
+            if !line.fixes.isEmpty {
+                Button { showFix.toggle() } label: {
+                    Text("fixed").font(Fonts.ui(10, .semibold)).foregroundStyle(p.live)
+                        .padding(.horizontal, 6)
+                        .overlay(Capsule().strokeBorder(p.live.opacity(0.35), lineWidth: 1))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Format.fixHelp(line.fixes))
+            }
             if line.question {
                 Text("question").font(Fonts.ui(10, .semibold)).foregroundStyle(p.link)
                     .padding(.horizontal, 6)
                     .overlay(Capsule().strokeBorder(p.link.opacity(0.35), lineWidth: 1))
             }
         }
-        .help(line.fixes.isEmpty ? "" : Format.fixHelp(line.fixes))
         .accessibilityElement(children: .combine)
     }
 

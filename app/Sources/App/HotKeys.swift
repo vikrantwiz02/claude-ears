@@ -1,5 +1,6 @@
-// System-wide shortcuts (⌥⌘P/C/E/A/S) with Carbon's RegisterEventHotKey, which needs no
-// Accessibility permission.
+// System-wide shortcuts (⌥⌘P/C/E/A) with Carbon's RegisterEventHotKey, which needs no
+// Accessibility permission. There is deliberately no global Stop: a stray key press in
+// another app must never end a recording. Stop lives in the panel and the ears menu.
 
 import AppKit
 import Carbon.HIToolbox
@@ -16,8 +17,15 @@ final class HotKeys {
     private var handler: EventHandlerRef?
     nonisolated(unsafe) static weak var current: HotKeys?
 
-    /// Registers ⌥⌘ + each key. Returns the letters that could not be registered
-    /// (another app already owns them).
+    /// The shortcuts, for Settings and the README.
+    static let list: [(letter: String, title: String)] = [
+        ("P", "Pause or resume"), ("C", "Compact strip under camera"),
+        ("E", "Show or hide the panel"), ("A", "Ask about the meeting"),
+    ]
+
+    /// Registers ⌥⌘ + each key. Returns the letters that could not be registered: another
+    /// app registered the same hotkey (eventHotKeyExistsErr), or no ref came back. Menu
+    /// shortcuts of other apps are not reported by the system; ears' key wins over those.
     @discardableResult
     func register(_ bindings: [(String, UInt32, @MainActor () -> Void)]) -> [String] {
         HotKeys.current = self
@@ -32,6 +40,7 @@ final class HotKeys {
                 refs.append(ref)
                 actions[id] = b.2
             } else {
+                // eventHotKeyExistsErr: another app holds it; any other error or a nil ref: unusable too.
                 failed.append(b.0)
             }
         }
@@ -58,5 +67,4 @@ final class HotKeys {
     static let keyC = UInt32(kVK_ANSI_C)
     static let keyE = UInt32(kVK_ANSI_E)
     static let keyA = UInt32(kVK_ANSI_A)
-    static let keyS = UInt32(kVK_ANSI_S)
 }

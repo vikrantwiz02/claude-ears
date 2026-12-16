@@ -47,7 +47,8 @@ final class SheetController {
     /// Sizes a sheet to its content, up to 84% of the screen (then it scrolls), keeping its top edge.
     private func fit(_ w: FloatingPanel?, _ contentHeight: CGFloat) {
         guard let w, contentHeight > 0 else { return }
-        let vis = (w.screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        guard let screen = w.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let vis = screen.visibleFrame
         let h = min(contentHeight, vis.height * 0.84)
         guard abs(h - w.frame.height) > 0.5 else { return }
         var f = w.frame
@@ -73,7 +74,7 @@ final class SheetController {
     }
 
     private func present(_ w: FloatingPanel) {
-        let screen = NSScreen.main ?? NSScreen.screens[0]
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { w.orderFrontRegardless(); return }
         let vis = screen.visibleFrame
         let h = min(w.frame.height, vis.height * 0.84)
         w.setFrame(NSRect(x: vis.midX - w.frame.width / 2, y: vis.midY - h / 2, width: w.frame.width, height: h), display: true)
@@ -142,7 +143,14 @@ struct SettingsView: View {
 
                 section("Knowledge")
                 row("Project folder", s.projectFolder.map { Format.tildePath($0) } ?? "Not set: the meeting window's folder is used") {
-                    Button("Change…") { chooseFolder() }.buttonStyle(PillButtonStyle())
+                    VStack(alignment: .trailing, spacing: 4) {
+                        Button("Change…") { chooseFolder() }.buttonStyle(PillButtonStyle())
+                        // The folder picker is a system window outside this app; it cannot be hidden.
+                        Text("The folder picker is visible to people you share with")
+                            .font(Fonts.ui(11)).foregroundStyle(p.mute)
+                            .multilineTextAlignment(.trailing).frame(maxWidth: 190, alignment: .trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 row("Past Claude Code chats", "Earlier chats on this Mac · secrets blanked out") {
                     toggle("Past chats", s.pastChats) { v in model.updateSetting("past_chats", .bool(v)) { $0.pastChats = v } }
@@ -156,7 +164,7 @@ struct SettingsView: View {
 
                 section("Names and words to spell right")
                 FlowLayout(spacing: 6) {
-                    ForEach(s.names, id: \.self) { n in
+                    ForEach(Array(s.names.enumerated()), id: \.offset) { _, n in
                         HStack(spacing: 6) {
                             Text(n).font(Fonts.ui(12.5)).foregroundStyle(p.ink)
                             Button { setNames(s.names.filter { $0 != n }) } label: {
@@ -179,7 +187,8 @@ struct SettingsView: View {
                 .padding(.vertical, 4)
 
                 section("Privacy and minutes")
-                row("Hide from screen sharing", "Check it with Preview what others see in the ears menu") {
+                row("Hide from screen sharing",
+                    "Covers the panel, these sheets and the ears menu. The menu-bar item stays visible, so it shows only \"ears\" while this is on. Check it with Preview what others see.") {
                     toggle("Hide from screen sharing", model.hideFromSharing) { v in model.setHideFromSharing(v) }
                 }
                 row("Send only speech to the cloud", "Silence doesn't use free minutes") {
@@ -190,6 +199,19 @@ struct SettingsView: View {
                 row("Your mic on this Mac only", "Saves about a third of free minutes; your lines arrive about a second later") {
                     toggle("Mic on this Mac", s.micLocal) { v in model.updateSetting("mic_local", .bool(v)) { $0.micLocal = v } }
                 }
+
+                section("Shortcuts (from any app)")
+                ForEach(HotKeys.list, id: \.letter) { k in
+                    row("⌥⌘\(k.letter)  \(k.title)", model.hotKeyFailures.contains(k.letter)
+                        ? "Could not be registered: another app already uses ⌥⌘\(k.letter). Use the ears menu instead." : nil) {
+                        if model.hotKeyFailures.contains(k.letter) {
+                            Image(systemName: "exclamationmark.triangle").foregroundStyle(p.asked)
+                                .accessibilityLabel("Not registered")
+                        }
+                    }
+                }
+                Text("To stop a recording, use Stop in the panel or the ears menu; it asks first.")
+                    .font(Fonts.ui(12)).foregroundStyle(p.mute).padding(.top, 6)
 
                 HStack {
                     Spacer()
@@ -276,6 +298,16 @@ struct SummaryView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if let s = model.meeting.summary {
                     content(s)
+                } else if let e = model.summaryError {
+                    VStack(spacing: 10) {
+                        Text(e).font(Fonts.ui(13)).foregroundStyle(p.soft)
+                            .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                        if model.meeting.lines.contains(where: { !$0.isMarker }) {
+                            Button("Try again") { model.requestSummary() }.buttonStyle(PillButtonStyle())
+                        }
+                    }
+                    .padding(.vertical, 30).frame(maxWidth: .infinity)
                 } else {
                     HStack(spacing: 10) {
                         if model.connection.isConnected { ProgressView().controlSize(.small) }

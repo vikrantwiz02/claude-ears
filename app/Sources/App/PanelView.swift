@@ -61,6 +61,8 @@ struct PanelView: View {
         VStack(spacing: 0) {
             Header(model: model)
             if let a = model.alertText { AlertBanner(text: a).padding(.bottom, 8) }
+            if model.confirmingStop { StopConfirmView(model: model).padding(.horizontal, 12).padding(.bottom, 8) }
+            if let e = model.errorText { ErrorBanner(model: model, text: e).padding(.bottom, 8) }
             NowCard(model: model, compact: true)
                 .padding(.horizontal, 12).padding(.bottom, 12)
         }
@@ -78,10 +80,24 @@ struct Header: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        HStack(spacing: 10) {
-            RecPill(model: model)
-            if !model.compact { Meters(model: model) }
+        HStack(spacing: 8) {
+            if model.compact {
+                RecPill(model: model).fixedSize()
+            } else {
+                // The meters give way first when the row is too narrow (for example "· paused").
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { RecPill(model: model).fixedSize(); Meters(model: model) }
+                    RecPill(model: model).fixedSize()
+                }
+            }
             Spacer(minLength: 4)
+            HStack(spacing: 0) { buttons }.fixedSize()
+        }
+        .padding(EdgeInsets(top: 12, leading: 14, bottom: 10, trailing: 10))
+        .background(WindowDragArea())
+    }
+
+    @ViewBuilder private var buttons: some View {
             IconButton(systemName: model.hideFromSharing ? "checkmark.shield" : "shield.slash",
                        help: model.hideFromSharing ? "Hidden from screen sharing" : "Visible in screen sharing",
                        on: model.hideFromSharing) { model.setHideFromSharing(!model.hideFromSharing) }
@@ -92,18 +108,21 @@ struct Header: View {
             }
             IconButton(systemName: "gearshape", help: "Settings (⌘,)") { model.hooks.openSettings() }
                 .keyboardShortcut(",", modifiers: .command)
-            if model.isRecording {
+            if model.stopping {
+                ProgressView().controlSize(.small).frame(width: 28, height: 28)
+                    .accessibilityLabel("Saving the transcript")
+            } else if model.isRecording {
                 IconButton(systemName: model.status.paused ? "play.fill" : "pause.fill",
                            help: model.status.paused ? "Resume recording (⌥⌘P)" : "Pause recording (⌥⌘P)") { model.togglePause() }
+                IconButton(systemName: "stop.fill", help: "Stop recording and save") {
+                    model.requestStop()
+                }
             } else {
                 IconButton(systemName: "record.circle", help: "Start recording (mic and meeting)") {
                     model.startRecording()
                 }
                 .disabled(!model.connection.isConnected)
             }
-        }
-        .padding(EdgeInsets(top: 12, leading: 14, bottom: 10, trailing: 10))
-        .background(WindowDragArea())
     }
 }
 
@@ -148,8 +167,9 @@ struct Meters: View {
 
     var body: some View {
         let last = model.meeting.lines.last { !$0.isMarker }
-        let fresh = last.map { model.isRecording && !model.status.paused && Date().timeIntervalSince(model.statusAt) + model.status.elapsed - $0.t < 2.5 } ?? false
-        HStack(spacing: 9) {
+        // model.now ticks every second, so the bars stop once lines stop arriving.
+        let fresh = last.map { model.isRecording && !model.status.paused && model.elapsed - $0.t < 2.5 } ?? false
+        HStack(spacing: 6) {
             Text("You").fixedSize()
             MeterBars(active: fresh && last?.speaker == "You", color: p.live)
             Text("Meeting").fixedSize()
@@ -220,8 +240,21 @@ struct Banners: View {
                 .background(RoundedRectangle(cornerRadius: 12).fill(p.fill(0.1)))
                 .padding(.horizontal, 12)
             }
+            if model.stopping {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Saving the transcript…").font(Fonts.ui(12.5)).foregroundStyle(p.soft)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 12).fill(p.fill(0.1)))
+                .padding(.horizontal, 12)
+            } else if model.confirmingStop {
+                StopConfirmView(model: model).padding(.horizontal, 12)
+            }
+            if let e = model.errorText { ErrorBanner(model: model, text: e) }
             if let a = model.alertText { AlertBanner(text: a) }
-            ForEach(model.notes, id: \.self) { n in
+            ForEach(Array(model.notes.enumerated()), id: \.offset) { _, n in
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "info.circle").foregroundStyle(p.link)
                     Text(n).font(Fonts.ui(12.5)).foregroundStyle(p.ink).fixedSize(horizontal: false, vertical: true)
@@ -233,7 +266,7 @@ struct Banners: View {
                 .background(RoundedRectangle(cornerRadius: 12).fill(p.fill(0.1)))
                 .padding(.horizontal, 12)
             }
-            ForEach(model.visibleWarnings, id: \.self) { w in
+            ForEach(Array(model.visibleWarnings.enumerated()), id: \.offset) { _, w in
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(p.asked)
                     Text(w).font(Fonts.ui(12.5)).foregroundStyle(p.ink).fixedSize(horizontal: false, vertical: true)
@@ -361,7 +394,7 @@ struct Footer: View {
             Rectangle().fill(p.edge2).frame(height: 1)
             HStack(spacing: 10) {
                 Circle().fill(model.status.meetingWindow.connected ? p.live : p.faint).frame(width: 6, height: 6)
-                    .help(model.status.meetingWindow.connected ? "Meeting window connected" : "Meeting window not connected")
+                    .accessibilityLabel(model.status.meetingWindow.connected ? "Meeting window connected" : "Meeting window not connected")
                 Text(Format.tildePath(model.projectFolder).isEmpty ? "No project folder" : Format.tildePath(model.projectFolder))
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 4)
@@ -376,13 +409,65 @@ struct Footer: View {
                         .frame(width: 60, height: 5)
                         Text(Format.minutesLeft(f))
                     }
-                    .help("Free cloud speech minutes left")
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Free cloud speech minutes: \(Format.minutesLeft(f))")
                 }
             }
             .font(Fonts.ui(11.5))
             .foregroundStyle(p.mute)
             .padding(.horizontal, 14).padding(.vertical, 9)
         }
+    }
+}
+
+/// "Stop recording and save?" with Cancel and Stop. Shown in the panel and in the
+/// menu-bar dropdown; Stop never ends a recording in one press.
+struct StopConfirmView: View {
+    @Bindable var model: AppModel
+    var compact = false
+    @Environment(\.palette) private var p
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("Stop recording and save?").font(Fonts.ui(13, .semibold))
+                .foregroundStyle(compact ? Color(hex: 0xF4F6FA) : p.ink)
+            Spacer(minLength: 4)
+            Button("Cancel") { model.confirmingStop = false }
+                .buttonStyle(PillButtonStyle())
+                .keyboardShortcut(.cancelAction)
+            Button("Stop") { model.stopAndSummarize() }
+                .buttonStyle(PillButtonStyle(primary: true))
+                .disabled(model.stopping)
+        }
+        .padding(.horizontal, compact ? 6 : 12).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 12).fill(p.rec.opacity(0.12)))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(p.rec.opacity(0.3), lineWidth: 1))
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// A server sentence that stays until dismissed; the text can be selected and copied
+/// (some hold a command to run).
+struct ErrorBanner: View {
+    var model: AppModel
+    var text: String
+    @Environment(\.palette) private var p
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.circle").foregroundStyle(p.rec)
+            Text(text).font(Fonts.ui(12.5)).foregroundStyle(p.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+            Button("Copy") { model.copy(text); model.show("Copied") }
+                .buttonStyle(.plain).font(Fonts.ui(12, .semibold)).foregroundStyle(p.mute)
+            Button("Dismiss") { model.errorText = nil }
+                .buttonStyle(.plain).font(Fonts.ui(12, .semibold)).foregroundStyle(p.mute)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 12).fill(p.rec.opacity(0.1)))
+        .padding(.horizontal, 12)
     }
 }
 

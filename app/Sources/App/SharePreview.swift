@@ -44,7 +44,7 @@ final class PreviewController {
             applySharing(w, hidden: model.hideFromSharing)
             window = w
         }
-        let vis = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        guard let vis = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
         window!.setFrameOrigin(NSPoint(x: vis.minX + 22, y: vis.minY + 84))
         window!.orderFrontRegardless()
         if !CGPreflightScreenCaptureAccess() {
@@ -91,7 +91,10 @@ final class PreviewController {
         state.needsPermission = false
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let screen = NSScreen.main ?? NSScreen.screens[0]
+            guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+                state.problem = "No display to capture."
+                return
+            }
             let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
             guard let display = content.displays.first(where: { $0.displayID == id }) ?? content.displays.first else {
                 state.problem = "No display to capture."

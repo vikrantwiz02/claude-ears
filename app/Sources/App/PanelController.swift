@@ -92,10 +92,12 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     // MARK: Frames
 
-    private var screen: NSScreen { panel.screen ?? NSScreen.main ?? NSScreen.screens[0] }
+    private var screen: NSScreen? { panel.screen ?? NSScreen.main ?? NSScreen.screens.first }
 
     func placeForMode(animated: Bool) {
-        let frame = model.compact ? compactFrame() : normalFrame()
+        // No display attached (a closed laptop with nothing connected): keep the frame.
+        guard let screen else { return }
+        let frame = model.compact ? compactFrame(screen) : normalFrame(screen)
         applyingFrame = true
         panel.setFrame(frame, display: true, animate: animated)
         applyingFrame = false
@@ -103,7 +105,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.maxSize = NSSize(width: model.compact ? 1200 : Self.widths.upperBound, height: 4000)
     }
 
-    private func normalFrame() -> NSRect {
+    private func normalFrame(_ screen: NSScreen) -> NSRect {
         let vis = screen.visibleFrame
         if let s = UserDefaults.standard.string(forKey: "panelFrame") {
             let r = NSRectFromString(s)
@@ -117,7 +119,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     /// Centred just under the menu bar, where the camera is.
-    private func compactFrame() -> NSRect {
+    private func compactFrame(_ screen: NSScreen) -> NSRect {
         let vis = screen.visibleFrame
         let w = min(760, screen.frame.width * 0.7)
         let h = max(80, compactHeight)

@@ -22,10 +22,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var menu: StatusMenu!
     var sheets: SheetController!
     var preview: PreviewController!
+    var sharingGuard: SharingGuard!
     let hotKeys = HotKeys()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
+        sharingGuard = SharingGuard(hidden: model.hideFromSharing)
         panel = PanelController(model: model)
         sheets = SheetController(model: model)
         preview = PreviewController(model: model)
@@ -36,6 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.panel.sharingChanged(hidden)
                 self?.sheets.sharingChanged(hidden)
                 self?.preview.sharingChanged(hidden)
+                self?.menu.sharingChanged(hidden)
+                self?.sharingGuard.set(hidden: hidden)
             },
             compactChanged: { [weak self] _ in self?.panel.compactChanged() },
             themeChanged: { [weak self] in
@@ -53,20 +57,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ("C", HotKeys.keyC, { [weak self] in self?.model.compact.toggle() }),
             ("E", HotKeys.keyE, { [weak self] in self?.model.togglePanel() }),
             ("A", HotKeys.keyA, { [weak self] in self?.model.focusAsk() }),
-            ("S", HotKeys.keyS, { [weak self] in self?.model.stopAndSummarize() }),
         ])
+        model.hotKeyFailures = failed
         panel.show()
         model.start()
-        // For trying the app by hand against the mock (app/dev/run.sh): open a sheet at launch.
-        switch ProcessInfo.processInfo.environment["EARS_DEV_OPEN"] {
-        case "settings": sheets.showSettings()
-        case "summary": model.requestSummary()
-        case "preview": model.setPreview(true)
-        default: break
+        // For trying the app by hand against the mock (app/dev/run.sh): open windows at launch,
+        // for example EARS_DEV_OPEN=menu,settings.
+        for what in (ProcessInfo.processInfo.environment["EARS_DEV_OPEN"] ?? "").split(separator: ",") {
+            switch what {
+            case "settings": sheets.showSettings()
+            case "summary": model.requestSummary()
+            case "preview": model.setPreview(true)
+            case "menu": DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.menu.open() }
+            case "stop": DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.model.requestStop() }
+            default: break
+            }
         }
         if !failed.isEmpty {
-            model.show("Another app uses ⌥⌘\(failed.joined(separator: ", ⌥⌘")); use the menu bar instead")
+            model.show("Could not set up ⌥⌘\(failed.joined(separator: ", ⌥⌘")); see Settings")
         }
+        sharingGuard.applyAll()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

@@ -119,7 +119,8 @@ def planned_engines(cfg: config.Config, mode: str, local: bool, has_key: Callabl
             if p != "whisper_local" and has_key(p):
                 engine = p
                 break
-    return {src: engine for src in SOURCES[mode].split(",")}
+    return {src: ("whisper_local" if src == "mic" and cfg.mic_local else engine)
+            for src in SOURCES[mode].split(",")}
 
 
 def _engine_line(engines: dict[str, str]) -> str:

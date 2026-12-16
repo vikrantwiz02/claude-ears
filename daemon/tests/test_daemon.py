@@ -1663,3 +1663,16 @@ async def test_cloud_engines_get_the_names_as_keyterms(session, tmp_path, ears_h
                ledger=Ledger(path=session.parent / "usage.json", minutes={}))
     cloud, = make.of("elevenlabs")
     assert cloud.keyterms == ["Qin", "Design Lab"]
+
+
+async def test_mic_on_this_mac_keeps_the_mic_local(session, tmp_path, ears_home):
+    (ears_home / "config.toml").write_text("mic_local = true\n")
+    mic = _wav(tmp_path / "mic.wav", ["en", 1.0])
+    sysw = _wav(tmp_path / "sys.wav", ["ja", 1.0])
+    make = Maker(elevenlabs=lambda: FakeProvider("elevenlabs", [(JA, "ja")]),
+                 whisper_local=_local((EN, "en")))
+    rc = await _run(session, _capture(mic, sysw), make, has_key=lambda n: n == "elevenlabs",
+                    ledger=Ledger(path=session.parent / "usage.json", minutes={}))
+    assert rc == 0
+    got = {l.speaker: l.provider for l in events.latest(session)}
+    assert got == {"You": "whisper_local", "Others": "elevenlabs"}

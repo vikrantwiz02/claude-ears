@@ -213,6 +213,7 @@ class _Daemon:
         self.speech_only = True  # config cloud_speech_only
         self.gate_warned = False
         self.paused = False
+        self.mic_local = False  # config mic_local: the mic never goes to a cloud engine
         self.spellings: list[str] = []  # config names: finals are corrected toward these
         self.paused_spans: dict[int, list[list[float]]] = {}  # source -> paused session spans
         self.pause_mark: Line | None = None
@@ -254,6 +255,7 @@ class _Daemon:
         self.names = list(cfg.providers)
         self.hints = list(cfg.languages)
         self.speech_only = bool(cfg.cloud_speech_only)
+        self.mic_local = bool(cfg.mic_local)
         self.spellings = names.clean_names(cfg.names)
         if self.ledger is None:
             try:
@@ -929,7 +931,8 @@ class _Source:
         self.woken = False
         self.ticked = False
         self.task: asyncio.Task | None = None
-        self.chain = EngineChain(d.names, d.local_only, self._make, d.ledger, d.has_key, d.clock)
+        self.local_only = d.local_only or (idx == 0 and d.mic_local)
+        self.chain = EngineChain(d.names, self.local_only, self._make, d.ledger, d.has_key, d.clock)
         self.held: LiveProvider | None = None
         self.engine: str | None = None  # name of the engine in use (kept after stop)
         self.reader: asyncio.Task | None = None
@@ -1044,7 +1047,7 @@ class _Source:
         """Load the speech gate once, if a cloud engine may get this source's audio."""
         self.gate_tried = True
         d = self.d
-        if not d.speech_only or d.local_only or not any(n != LOCAL for n in d.names):
+        if not d.speech_only or self.local_only or not any(n != LOCAL for n in d.names):
             return
         try:
             self.gate = await asyncio.to_thread(_new_gate)

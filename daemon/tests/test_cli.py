@@ -1020,3 +1020,10 @@ def test_status_shows_paused(ears_home, root):
     deps = make_deps(root)
     cli.main(["status"], deps)
     assert deps.lines[0].endswith("· paused for 00:01:05")
+
+
+def test_planned_engines_with_mic_on_this_mac():
+    cfg = config.Config(mic_local=True)
+    assert cli.planned_engines(cfg, "both", False, lambda p: True) == {
+        "mic": "whisper_local", "system": "elevenlabs"}
+    assert cli.planned_engines(cfg, "meeting", False, lambda p: True) == {"system": "elevenlabs"}

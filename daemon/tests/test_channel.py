@@ -1090,3 +1090,27 @@ def test_instructions_ask_for_the_answer_block():
                    "chat", "repo", "github", "brief", "general", "eid attribute",
                    "one line"):
         assert phrase in text, phrase
+
+
+def test_answer_settings_ride_on_the_event_when_not_default(sess, ears_home):
+    (ears_home / "config.toml").write_text(
+        'answer_length = "detailed"\nanswer_language = "hi"\neffort = "fastest"\n')
+    r = Rig()
+    r.tick()
+    add(sess, "s-1", "What is the capital of Japan?")
+    r.settle()
+    m = r.events[0]["meta"]
+    assert (m["length"], m["answer_lang"], m["depth"]) == ("detailed", "hi", "fastest")
+
+
+def test_default_answer_settings_add_nothing(sess):
+    r = Rig()
+    r.tick()
+    add(sess, "s-1", "What is the capital of Japan?")
+    r.settle()
+    assert not {"length", "answer_lang", "depth"} & set(r.events[0]["meta"])
+
+
+def test_instructions_explain_the_answer_settings():
+    for phrase in ("length", "answer_lang", "depth", "detailed", "fastest", "deepest"):
+        assert phrase in channel.INSTRUCTIONS, phrase

@@ -106,6 +106,11 @@ project files; up to 6 💬 lines.
 - kind="variant": redo your earlier answer to the question shown, in the form asked for \
 (the want attribute), with the same facts.
 - Asks and variants come from the user, but the NEVER list still applies to them.
+- The user's answer settings, when set, ride on the event: length="detailed" (up to 5 \
+lines instead of 1-3), answer_lang (en, ja, or hi = casual Roman Hindi; otherwise the \
+question's language), depth="fastest" (answer from the attached lines and general \
+knowledge; look up only if the answer depends on it) or depth="deepest" (check the \
+project, chats and connected tools thoroughly before answering). Follow them.
 
 For the ears app: end every reply with exactly one block on one line, after the \
 source tag. It repeats your answer as JSON and adds nothing new:
@@ -532,7 +537,7 @@ class Watcher:
             parts += [PAST_HEADER, chats.format_hits(hits)]
         t = lines[-1].start if lines else 0.0
         meta = {"speaker": "You", "at": transcript._stamp(t), "kind": "ask", "count": "1",
-                "past_chats": str(len(hits)), "eid": row["eid"]}
+                "past_chats": str(len(hits)), "eid": row["eid"], **self._settings_meta()}
         record = {"eid": row["eid"], "ts": self.clock(), "kind": "ask", "speaker": "You",
                   "t": t, "at": meta["at"], "lang": "", "questions": [], "text": row["text"]}
         return {"content": "\n".join(parts), "meta": meta}, record
@@ -556,7 +561,7 @@ class Watcher:
         speaker = orig.get("speaker") if isinstance(orig.get("speaker"), str) else "You"
         at = orig.get("at") if isinstance(orig.get("at"), str) else "00:00:00"
         meta = {"speaker": speaker, "at": at, "kind": "variant", "count": "1", "past_chats": "0",
-                "eid": row["eid"], "of": row["of"], "want": row["want"]}
+                "eid": row["eid"], "of": row["of"], "want": row["want"], **self._settings_meta()}
         record = {"eid": row["eid"], "ts": self.clock(), "kind": "variant",
                   "variant_of": row["of"], "want": row["want"], "speaker": speaker,
                   "t": orig.get("t", 0.0), "at": at, "lang": orig.get("lang", ""),
@@ -638,6 +643,7 @@ class Watcher:
             "count": str(len(self.pending)),
             "past_chats": str(len(hits)),
             "eid": eid,
+            **self._settings_meta(),
         }
         asked = [self._fresh(s, l) for s, l, _, _ in self.pending]
         record = {
@@ -648,6 +654,17 @@ class Watcher:
                           for l in asked],
         }
         return {"content": "\n".join(parts), "meta": meta}, record
+
+    def _settings_meta(self) -> dict:
+        """The user's answer settings that differ from the defaults."""
+        out = {}
+        for key, field_, default in (("length", "answer_length", "short"),
+                                     ("answer_lang", "answer_language", "same"),
+                                     ("depth", "effort", "balanced")):
+            v = getattr(self.cfg, field_, default)
+            if v != default:
+                out[key] = v
+        return out
 
     def _log(self, record: dict) -> None:
         """Note the event in the recording's channel_events.jsonl, for answer capture."""

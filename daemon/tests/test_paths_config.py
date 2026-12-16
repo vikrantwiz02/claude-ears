@@ -131,3 +131,22 @@ def test_config_cloud_speech_only_must_be_bool(ears_home, v):
     (ears_home / "config.toml").write_text(f"cloud_speech_only = {v}\n")
     assert config.load().cloud_speech_only is True
     assert "cloud_speech_only" in config.last_warning()
+
+
+def test_app_settings_defaults_and_validation(ears_home):
+    from ears import config
+
+    c = config.Config()
+    assert (c.answer_length, c.answer_language, c.effort) == ("short", "same", "balanced")
+    assert (c.project_folder, c.past_meetings, c.brief_github) == ("", True, True)
+    assert (c.hide_from_sharing, c.mic_local) == (True, False)
+    (ears_home / "config.toml").write_text(
+        'answer_length = "long"\nanswer_language = "fr"\neffort = "max"\nmic_local = "yes"\n'
+        'project_folder = 3\nhide_from_sharing = false\nanswer_language = "ja"\n'.replace(
+            'answer_language = "ja"\n', ""))
+    c = config.load()
+    assert (c.answer_length, c.answer_language, c.effort, c.mic_local) == (
+        "short", "same", "balanced", False)
+    assert c.hide_from_sharing is False and c.project_folder == ""
+    for name in ("answer_length", "answer_language", "effort", "mic_local", "project_folder"):
+        assert name in config.last_warning()

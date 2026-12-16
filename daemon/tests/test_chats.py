@@ -836,3 +836,27 @@ def test_replies_to_other_channels_are_still_indexed(projects):
     write(f, [channel_event(server="plugin:telegram:telegram"), say("phone reply about plover")])
     chats.update_index(projects, days=90, now=NOW)
     assert texts("plover")
+
+
+# --- 0.2.2 re-review (N1, N2) ---------------------------------------------------------------
+
+
+def test_rare_verdict_is_rechecked_after_the_index_grows(projects, monkeypatch):
+    monkeypatch.setattr(chats, "RARE_MAX", 3)
+    related_index(projects, [("Mina reviews it", "/x/a", "2026-12-01T00:00:00Z")])
+    assert len(chats.related("Did someone ask Mina today?")) == 1  # rare in a partial index
+    for i in range(4):
+        write(projects / "-m" / f"m{i}.jsonl", [rec("user", f"Mina note {i}", session=f"m{i}")])
+    chats.update_index(projects, days=90, now=NOW)
+    assert chats.related("Did someone ask Mina today?") == []  # now common: not rare
+
+
+def test_channel_event_without_origin_server_falls_back_to_the_tag(projects):
+    ev = channel_event()
+    ev["origin"] = {"kind": "channel"}
+    other = channel_event(server="plugin:telegram:telegram")
+    other["origin"] = {"kind": "channel"}
+    write(projects / "p" / "a.jsonl", [ev, say("guessed reply about heron")])
+    write(projects / "p" / "b.jsonl", [other, say("phone reply about plover")], )
+    chats.update_index(projects, days=90, now=NOW)
+    assert texts("heron") == [] and texts("plover")

@@ -255,8 +255,8 @@ def _channel_event(obj: dict) -> bool:
     if obj.get("type") != "user":
         return False
     origin = obj.get("origin")
-    if isinstance(origin, dict) and origin.get("kind") == "channel":
-        return re.search(r"\bears\b", str(origin.get("server", ""))) is not None
+    if isinstance(origin, dict) and origin.get("kind") == "channel" and origin.get("server"):
+        return re.search(r"\bears\b", str(origin["server"])) is not None
     msg = obj.get("message")
     content = msg.get("content") if isinstance(msg, dict) else None
     return any(_EARS_EVENT.match(t.lstrip()) for t in _blocks(content))
@@ -600,7 +600,10 @@ def _matched(term: str, low: str) -> bool:
     return re.search(rf"(?<![a-z0-9]){re.escape(term)}{end}", low) is not None
 
 
-_DF: dict[tuple[str, str, int], int] = {}  # (index, term, cap) -> rows, capped; per process
+# (index, term, cap) of terms found in more than RARE_MAX rows, per process. Only that
+# verdict is kept: rows only grow between rebuilds, so a common term stays common, while
+# a term rare in a partial index (during a build) is counted again next time.
+_COMMON: set[tuple[str, str, int]] = set()
 
 
 def _rare_in_index(con, path: Path, term: str) -> bool:
@@ -608,10 +611,13 @@ def _rare_in_index(con, path: Path, term: str) -> bool:
     if not phrases:
         return False
     key = (str(path), term, RARE_MAX)
-    if key not in _DF:
-        _DF[key] = con.execute("SELECT count(*) FROM (SELECT 1 FROM msgs WHERE msgs MATCH ? LIMIT ?)",
-                               (" OR ".join(phrases), RARE_MAX + 1)).fetchone()[0]
-    return _DF[key] <= RARE_MAX
+    if key in _COMMON:
+        return False
+    n = con.execute("SELECT count(*) FROM (SELECT 1 FROM msgs WHERE msgs MATCH ? LIMIT ?)",
+                    (" OR ".join(phrases), RARE_MAX + 1)).fetchone()[0]
+    if n > RARE_MAX:
+        _COMMON.add(key)
+    return n <= RARE_MAX
 
 
 def related(question: str, context=(), cwd: str | None = None, exclude=(),

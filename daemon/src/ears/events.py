@@ -17,16 +17,29 @@ class Line:
     text: str
     status: str  # "live" | "final" | "uncorrected" | "pending"
     provider: str
+    fixes: list[dict] | None = None  # names-list corrections: [{"from", "to"}]
 
 
 def append(session: Path, line: Line) -> None:
-    data = json.dumps(asdict(line), ensure_ascii=False) + "\n"
+    row = asdict(line)
+    if not row.get("fixes"):
+        row.pop("fixes", None)  # rows without corrections keep their old shape
+    data = json.dumps(row, ensure_ascii=False) + "\n"
     with open(Path(session) / LIVE_FILE, "a", encoding="utf-8") as f:
         f.write(data)
         f.flush()
 
 
-_NAMES = [f.name for f in fields(Line)]
+_NAMES = [f.name for f in fields(Line) if f.name != "fixes"]
+
+
+def _fixes(v) -> list[dict] | None:
+    if not isinstance(v, list) or not v:
+        return None
+    if not all(isinstance(f, dict) and isinstance(f.get("from"), str) and isinstance(f.get("to"), str)
+               for f in v):
+        return None
+    return [{"from": f["from"], "to": f["to"]} for f in v]
 
 
 def parse_row(row: str) -> Line | None:
@@ -35,11 +48,11 @@ def parse_row(row: str) -> Line | None:
         obj = json.loads(row)
         if not isinstance(obj, dict):
             return None
-        line = Line(**{n: obj[n] for n in _NAMES})
+        line = Line(**{n: obj[n] for n in _NAMES}, fixes=_fixes(obj.get("fixes")))
         line.rev = int(line.rev)
         line.start = float(line.start)
         line.end = float(line.end)
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, OverflowError):
         return None
     if not all(isinstance(getattr(line, n), str)
                for n in ("id", "speaker", "lang", "text", "status")):

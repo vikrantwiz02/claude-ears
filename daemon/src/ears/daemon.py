@@ -76,7 +76,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from ears import config, events, frames, questions, romanize, state, transcript, vad
+from ears import config, events, frames, names, questions, romanize, state, transcript, vad
 from ears.audio_store import RATE, AudioStore
 from ears.credit import Ledger
 from ears.events import Line
@@ -213,6 +213,7 @@ class _Daemon:
         self.speech_only = True  # config cloud_speech_only
         self.gate_warned = False
         self.paused = False
+        self.spellings: list[str] = []  # config names: finals are corrected toward these
         self.paused_spans: dict[int, list[list[float]]] = {}  # source -> paused session spans
         self.pause_mark: Line | None = None
 
@@ -253,6 +254,7 @@ class _Daemon:
         self.names = list(cfg.providers)
         self.hints = list(cfg.languages)
         self.speech_only = bool(cfg.cloud_speech_only)
+        self.spellings = names.clean_names(cfg.names)
         if self.ledger is None:
             try:
                 self.ledger = Ledger()
@@ -589,7 +591,12 @@ class _Daemon:
     # --- pause -----------------------------------------------------------------
 
     def _reload(self) -> None:
-        """Apply the pause switch from state.json (this recording's only)."""
+        """Apply the pause switch from state.json (this recording's only) and pick up a
+        changed names list."""
+        try:
+            self.spellings = names.clean_names(config.load().names)
+        except Exception:
+            log.exception("could not reload the names list")
         try:
             s = state.read()
             if s is None or Path(s.session).resolve() != self.session.resolve():
@@ -693,6 +700,17 @@ class _Daemon:
         text = questions.normalize_punct(questions.strip_stray_marks(text))
         return text, questions.fix_lang(text, lang, self.hints)
 
+    def fix_names(self, text: str, lang: str) -> tuple[str, list[dict] | None]:
+        """Text corrected toward the names list, and the corrections (None if none)."""
+        if not self.spellings or not text:
+            return text, None
+        try:
+            text, fixes = names.correct(text, lang, self.spellings)
+        except Exception:
+            log.exception("names correction failed")
+            return text, None
+        return text, fixes or None
+
     def add_pending(self, src: int, line: Line) -> None:
         self.pending[line.id] = (src, line)
 
@@ -732,7 +750,8 @@ class _Daemon:
             log.warning("romanization failed (%s); using the fallback", e)
             out, oks = [romanize.fallback(l.text) for l in batch], [False] * len(batch)
         for line, text, ok in zip(batch, out, oks):
-            new = replace(line, rev=line.rev + 1, text=text,
+            text, fixes = self.fix_names(text, line.lang)
+            new = replace(line, rev=line.rev + 1, text=text, fixes=fixes,
                           status="final" if ok else "uncorrected")
             try:
                 events.append(self.session, new)
@@ -808,8 +827,10 @@ class _Daemon:
                 return
             self.pending.pop(line_id, None)
             text, lang = self.clean(" ".join(texts), lang or line.lang)
+            text, fixes = self.fix_names(text, lang)
             self.append(src, replace(  # text "" = no speech; transcript.md skips it
                 line, rev=line.rev + 1, text=text, lang=lang, status="final", provider=LOCAL,
+                fixes=fixes,
             ))
 
     async def _speech(self, pcm: bytes, start: float) -> list[bytes]:
@@ -931,6 +952,8 @@ class _Source:
         inst = self.d.make(name)
         if self.idx == 1 and hasattr(inst, "diarize") and not self.diarize_off:
             inst.diarize = True
+        if hasattr(inst, "keyterms") and self.d.spellings:
+            inst.keyterms = list(self.d.spellings)
         return inst
 
     def _diarize_refused(self, inst: LiveProvider, err: ProviderError) -> None:
@@ -1267,11 +1290,12 @@ class _Source:
         self.final_from = inst
         self.covered = max(self.covered, f.end)
         text, lang = self.d.clean(" ".join(str(f.text).split()), f.lang or "und")
+        text, fixes = self.d.fix_names(text, lang)
         if text:
             self.d.append(self.idx, Line(
                 id=self.d.new_id(self.idx), rev=0, start=f.start, end=f.end,
                 speaker=self.d.speaker(self.idx, inst, f.speaker), lang=lang,
-                text=text, status="live", provider=inst.name,
+                text=text, status="live", provider=inst.name, fixes=fixes,
             ))
         if inst.name == LOCAL and self.chain.degraded:
             self.chain.mark_local_ok()

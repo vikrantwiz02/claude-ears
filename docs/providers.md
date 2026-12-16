@@ -29,6 +29,15 @@ Module: `daemon/src/ears/providers/elevenlabs.py`, class `ElevenLabsLive`, `name
 | Billing of filtered audio | "Filtering doesn't change billing: all audio you stream is billed, including audio the filter ignores" | https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/transcripts-and-commit-strategies |
 | Paid price (for reference) | Scribe v2 Realtime $0.22 per hour | https://elevenlabs.io/pricing/api ; https://elevenlabs.io/realtime-speech-to-text-api |
 
+### Key terms from the names list (0.4)
+
+| Item | Fact | Source |
+|---|---|---|
+| Parameter | Query parameter `keyterms`, "array of strings": "List of keyterms the model is biased towards." The page lists it for the realtime endpoint without limiting it to one model, and gives no numeric limits (the `update_keyterms` message can be rejected with `too_many_terms`, `too_many_characters`, `invalid_keyterm`, so limits exist) | https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime (read 2026-12-16) |
+| What ears sends | The config `names` list as repeated `keyterms=` query parameters (how an array is encoded is not stated on the page; repeated parameters are the usual form), at most 50 terms of at most 50 characters each | `daemon/src/ears/providers/elevenlabs.py` |
+| If refused | An HTTP 4xx on connect while key terms are set reconnects once without them (for that engine's later sockets too), so a rejected list never costs the cloud engine | same |
+| Not verified live | Whether the server accepts the repeated form and how much the bias helps on names like "Qin"; ears still post-corrects every final from the names list (`ears.names`) | — |
+
 ### Speech-only sending (0.2.1)
 
 Because every second sent is billed, the daemon sends a cloud engine only what a

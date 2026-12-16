@@ -26,6 +26,7 @@ class Config:
     past_chats_days: int = 90  # only chats touched in this many days are indexed
     past_chats_exclude: list[str] = field(default_factory=list)  # project paths left out
     cloud_speech_only: bool = True  # send a cloud engine only audio with speech in it
+    names: list[str] = field(default_factory=list)  # names and terms to spell right
 
 
 LIVE_ANSWERS = ("questions", "trigger", "off")
@@ -51,7 +52,7 @@ def _num(v) -> bool:
 
 
 def _ok(name: str, v) -> bool:
-    if name in ("languages", "providers", "wake_words", "past_chats_exclude"):
+    if name in ("languages", "providers", "wake_words", "past_chats_exclude", "names"):
         return _str_list(v)
     if name in ("local_only_default", "consent_ack", "past_chats", "cloud_speech_only"):
         return isinstance(v, bool)

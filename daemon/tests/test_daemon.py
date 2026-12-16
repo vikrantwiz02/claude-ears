@@ -1612,3 +1612,54 @@ async def test_sigusr1_rereads_the_pause_switch(session, tmp_path):
         daemon.RETRY_S = old
         stop.set()
     assert await task == 0
+
+
+# --- names list (0.4) ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_dictionary(monkeypatch):
+    from ears import names
+
+    monkeypatch.setattr(names, "_words", frozenset())
+
+
+async def test_finals_are_corrected_from_the_names_list(session, tmp_path, ears_home,
+                                                        no_dictionary):
+    (ears_home / "config.toml").write_text('names = ["Qin"]\nproviders = ["whisper_local"]\n')
+    mic = _wav(tmp_path / "mic.wav", ["en", 1.0])
+    make = Maker(whisper_local=_local(("Rin, can you check with the founder?", "en")))
+    rc = await _run(session, _capture(mic), make)
+    assert rc == 0
+    (line,) = events.latest(session)
+    assert line.text == "Qin, can you check with the founder?"
+    assert line.fixes == [{"from": "Rin", "to": "Qin"}]
+
+
+async def test_romanized_revision_is_corrected_too(session, tmp_path, ears_home, monkeypatch,
+                                                   no_dictionary):
+    (ears_home / "config.toml").write_text('names = ["Qin"]\nproviders = ["whisper_local"]\n')
+
+    async def fake(texts):
+        return ["Rin se poochho" for _ in texts], [True] * len(texts)
+
+    monkeypatch.setattr(romanize, "romanize_each", fake)
+    mic = _wav(tmp_path / "mic.wav", ["hi", 1.0])
+    make = Maker(whisper_local=_local((HI, "hi")))
+    assert await _run(session, _capture(mic), make) == 0
+    (line,) = events.latest(session)
+    assert line.text == "Qin se poochho" and line.fixes == [{"from": "Rin", "to": "Qin"}]
+
+
+async def test_cloud_engines_get_the_names_as_keyterms(session, tmp_path, ears_home):
+    (ears_home / "config.toml").write_text('names = ["Qin", "Design Lab"]\n')
+
+    class Keyed(FakeProvider):
+        keyterms: list = []
+
+    mic = _wav(tmp_path / "mic.wav", ["en", 1.0])
+    make = Maker(elevenlabs=lambda: Keyed("elevenlabs", [(EN, "en")]), whisper_local=_local())
+    await _run(session, _capture(mic), make, has_key=lambda n: n == "elevenlabs",
+               ledger=Ledger(path=session.parent / "usage.json", minutes={}))
+    cloud, = make.of("elevenlabs")
+    assert cloud.keyterms == ["Qin", "Design Lab"]

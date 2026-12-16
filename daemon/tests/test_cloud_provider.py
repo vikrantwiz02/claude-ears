@@ -1130,3 +1130,75 @@ async def test_busy_stream_close_is_still_a_failure(short_idle):
         got = await asyncio.wait_for(_collect(p), 5)
         await p.close()
     assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
+
+
+# --- names list as key terms (0.4) ---------------------------------------------------------
+
+
+async def test_keyterms_go_in_the_url_when_set():
+    from urllib.parse import parse_qs, urlsplit
+
+    srv, _ = await _run_with_keyterms(["Qin", "Design Lab"])
+    q = parse_qs(urlsplit(srv.path).query)
+    assert q["keyterms"] == ["Qin", "Design Lab"]
+    srv, _ = await _run_with_keyterms([])
+    assert "keyterms" not in srv.path
+
+
+async def test_keyterms_are_capped():
+    from urllib.parse import parse_qs, urlsplit
+
+    many = [f"term{i}" for i in range(200)] + ["x" * 300]
+    srv, _ = await _run_with_keyterms(many)
+    got = parse_qs(urlsplit(srv.path).query)["keyterms"]
+    assert len(got) == ElevenLabsLive.KEYTERMS_MAX and all(len(t) <= 50 for t in got)
+
+
+async def test_refused_keyterms_reconnect_without_them():
+    from http import HTTPStatus
+
+    paths = []
+
+    def process_request(connection, request):
+        paths.append(request.path)
+        if "keyterms" in request.path:
+            return connection.respond(HTTPStatus.BAD_REQUEST, "bad keyterms\n")
+        return None
+
+    async def handler(ws):
+        async for raw in ws:
+            if json.loads(raw).get("commit"):
+                await ws.send(json.dumps(MSGS["committed_with_timestamps"]))
+                await ws.close()
+
+    server = await websockets.serve(handler, "127.0.0.1", 0, process_request=process_request)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        p = ElevenLabsLive(SECRET, url=f"ws://127.0.0.1:{port}/v1/speech-to-text/realtime")
+        p.keyterms = ["Qin"]
+        await p.start(["en"])
+        await p.send(b"\x00\x00" * 1600, 0.0)
+        await p.close()
+        got = await asyncio.wait_for(_collect(p), 5)
+    finally:
+        server.close()
+        await server.wait_closed()
+    assert len(paths) == 2 and "keyterms" in paths[0] and "keyterms" not in paths[1]
+    assert got and not isinstance(got[0], ProviderError)
+
+
+async def _run_with_keyterms(terms):
+    async def script(ws, received):
+        async for raw in ws:
+            if json.loads(raw).get("commit"):
+                await ws.send(json.dumps(MSGS["committed_with_timestamps"]))
+                await ws.close()
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        p.keyterms = list(terms)
+        await p.start(["en"])
+        await p.send(b"\x00\x00" * 1600, 0.0)
+        await p.close()
+        got = await asyncio.wait_for(_collect(p), 5)
+    return srv, got

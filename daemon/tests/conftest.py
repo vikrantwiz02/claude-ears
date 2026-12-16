@@ -5,7 +5,7 @@ import keyring
 import pytest
 from keyring.backend import KeyringBackend
 
-BANNED_EXECUTABLES = {"osascript", "brew", "security", "swiftc", "uv"}
+BANNED_EXECUTABLES = {"osascript", "brew", "security", "swiftc", "uv", "gh"}
 
 
 class FakeKeyring(KeyringBackend):
@@ -47,7 +47,7 @@ def _headless_claude(args) -> bool:
 
 @pytest.fixture(autouse=True)
 def refuse_real_tools(monkeypatch, request):
-    """Refuse osascript, brew, security, swiftc and uv by executable name, and headless
+    """Refuse osascript, brew, security, swiftc, uv and gh by executable name, and headless
     `claude -p` calls (tests marked `claude` may call it)."""
     real_init = subprocess.Popen.__init__
     allow_claude = request.node.get_closest_marker("claude") is not None

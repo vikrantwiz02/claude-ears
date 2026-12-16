@@ -4,7 +4,7 @@ import keyring
 import pytest
 
 
-@pytest.mark.parametrize("tool", ["osascript", "brew", "security", "swiftc", "uv"])
+@pytest.mark.parametrize("tool", ["osascript", "brew", "security", "swiftc", "uv", "gh"])
 def test_real_tools_refused(tool):
     with pytest.raises(RuntimeError, match="real"):
         subprocess.run([tool, "--version"])

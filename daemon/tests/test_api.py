@@ -64,8 +64,9 @@ class Server:
             proc_command=ours, kill=lambda pid, sig: self.kills.append((pid, sig)))
         self.projects = tmp_path / "projects"
         self.projects.mkdir(exist_ok=True)
+        self.cmds = []
         opts = dict(poll=0.05, translate_every=0.1, todo_every=0.2, talk_every=0.1, idle=30.0,
-                    heartbeat=0.3)
+                    heartbeat=0.3, run_cmd=lambda argv, cwd, timeout: self.cmds.append(argv) or "")
         opts.update(kw)
         self.api = api.Api(deps=deps, runner=self.runner, projects=self.projects, **opts)
         self.api.start()

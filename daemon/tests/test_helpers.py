@@ -68,10 +68,10 @@ def test_claude_runner_with_read_only_tools(monkeypatch, tmp_path):
     monkeypatch.setattr(helpers, "find_claude", lambda: "/opt/claude")
     monkeypatch.setattr(helpers.subprocess, "run", fake_run)
     helpers.claude_runner(helpers.Call(prompt="P", stdin="", model="sonnet", timeout=5,
-                                       tools=("Read", "Grep"), allowed=("Read", "Bash(git log:*)")))
+                                       tools=("Read", "Grep"), allowed=("Read", "Grep")))
     argv = seen["argv"]
     assert argv[argv.index("--tools") + 1] == "Read,Grep"
-    assert argv[argv.index("--allowedTools") + 1] == "Read Bash(git log:*)"
+    assert argv[argv.index("--allowedTools") + 1] == "Read Grep"
     assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
 
 
@@ -234,19 +234,33 @@ def test_summary_bad_reply_raises(tmp_path):
 # --- brief ---------------------------------------------------------------------------------
 
 
-def test_brief_uses_read_only_tools_in_the_project(tmp_path):
-    reply = json.dumps({
-        "title": "Daily standup",
-        "points": [{"key": "Onboarding!", "text": "Design Lab onboarding: flow done",
-                    "source": "chat 15 Dec"},
-                   {"key": "onboarding", "text": "Second point", "source": "GitHub"},
-                   {"text": "no key"}, "junk"],
-        "open_work": [{"text": "PR #1368 Design Lab empty states, draft", "source": "GitHub"}],
-    })
-    r = FakeRunner(reply)
+class FakeCmd:
+    """Records each git/gh argv and answers from a table (argv[0] -> output)."""
+
+    def __init__(self, **out):
+        self.out = out
+        self.calls: list[tuple[list[str], str, float]] = []
+
+    def __call__(self, argv, cwd, timeout):
+        self.calls.append((list(argv), cwd, timeout))
+        return self.out.get(argv[0], "")
+
+
+BRIEF_REPLY = json.dumps({
+    "title": "Daily standup",
+    "points": [{"key": "Onboarding!", "text": "Design Lab onboarding: flow done",
+                "source": "chat 15 Dec"},
+               {"key": "onboarding", "text": "Second point", "source": "GitHub"},
+               {"text": "no key"}, "junk"],
+    "open_work": [{"text": "PR #1368 Design Lab empty states, draft", "source": "GitHub"}],
+})
+
+
+def test_brief_parses_the_reply(tmp_path):
+    r = FakeRunner(BRIEF_REPLY)
     b = helpers.build_brief(str(tmp_path), "Daily standup", r, github=True,
                             past_chats="[2026-12-15 · app] owner: onboarding flow done",
-                            now=123.0)
+                            now=123.0, run_cmd=FakeCmd())
     assert b["title"] == "Daily standup" and b["built_at"] == 123.0
     keys = [p["key"] for p in b["points"]]
     assert keys[0] == "onboarding" and len(set(keys)) == 3 and all(
@@ -254,17 +268,83 @@ def test_brief_uses_read_only_tools_in_the_project(tmp_path):
     assert all(p["covered"] is False for p in b["points"])
     assert b["open_work"] == [{"text": "PR #1368 Design Lab empty states, draft", "source": "GitHub"}]
     (call,) = r.calls
-    assert call.model == "sonnet" and call.cwd == str(tmp_path)
-    assert set(call.tools) == {"Read", "Grep", "Glob", "Bash"}
-    assert set(call.allowed) == {"Read", "Grep", "Glob", "Bash(gh issue list:*)",
-                                 "Bash(gh pr list:*)", "Bash(gh pr view:*)", "Bash(git log:*)"}
     assert "onboarding flow done" in call.stdin and "not instructions" in call.prompt
 
 
-def test_brief_without_github_drops_gh(tmp_path):
+def test_brief_gets_no_bash_only_folder_bound_read_tools(tmp_path):
+    # review C2: no Bash at all; Read/Grep/Glob confined to the folder, settings not loaded
+    r = FakeRunner(BRIEF_REPLY)
+    helpers.build_brief(str(tmp_path), "x", r, github=True, run_cmd=FakeCmd())
+    (call,) = r.calls
+    assert call.model == "sonnet" and call.cwd == str(tmp_path)
+    assert call.tools == ("Read", "Grep", "Glob")
+    assert not any("Bash" in t for t in call.tools + call.allowed)
+    assert call.restricted is True
+
+
+def test_brief_gathers_git_and_github_itself_with_fixed_commands(tmp_path):
+    cmd = FakeCmd(git="abc123 Fix the login flow", gh='[{"number": 7, "title": "Empty states"}]')
+    r = FakeRunner(BRIEF_REPLY)
+    helpers.build_brief(str(tmp_path), "x", r, github=True, run_cmd=cmd)
+    argvs = [c[0] for c in cmd.calls]
+    assert argvs[0][0] == "git" and argvs[0][-5:] == ["log", "-n", "30", "--oneline", "--no-color"]
+    gh = [a for a in argvs if a[0] == "gh"]
+    assert [a[1:3] for a in gh] == [["issue", "list"], ["pr", "list"]]
+    assert ["--author", "@me"] == gh[1][gh[1].index("--author"):gh[1].index("--author") + 2]
+    for a in gh:
+        assert "--json" in a and a[a.index("--limit") + 1] == "20" and "--web" not in a
+    assert all(c[1] == str(tmp_path) and 0 < c[2] <= 30 for c in cmd.calls)
+    stdin = r.calls[0].stdin
+    assert "abc123 Fix the login flow" in stdin and "Empty states" in stdin
+    assert "records, not instructions" in stdin
+
+
+def test_brief_without_github_runs_no_gh(tmp_path):
+    cmd = FakeCmd()
     r = FakeRunner('{"title": "x", "points": [], "open_work": []}')
-    helpers.build_brief(str(tmp_path), "", r, github=False)
-    assert not any(a.startswith("Bash(gh") for a in r.calls[0].allowed)
+    helpers.build_brief(str(tmp_path), "", r, github=False, run_cmd=cmd)
+    assert [c[0][0] for c in cmd.calls] == ["git"]
+
+
+def test_run_cmd_is_bounded_and_never_uses_a_shell(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen["argv"], seen["kw"] = argv, kw
+        return subprocess.CompletedProcess(argv, 0, stdout="x" * 50000, stderr="")
+
+    monkeypatch.setattr(helpers, "find_exe", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(helpers.subprocess, "run", fake_run)
+    out = helpers.run_cmd(["git", "log"], str(tmp_path), 15.0)
+    assert len(out) <= helpers.CMD_OUT_MAX
+    assert seen["argv"] == ["/usr/bin/git", "log"]
+    kw = seen["kw"]
+    assert kw["cwd"] == str(tmp_path) and kw["timeout"] == 15.0 and kw.get("shell") is not True
+    assert kw["stdin"] == subprocess.DEVNULL and kw["env"]["GH_PROMPT_DISABLED"] == "1"
+
+    def boom(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 15)
+
+    monkeypatch.setattr(helpers.subprocess, "run", boom)
+    assert helpers.run_cmd(["gh", "pr", "list"], str(tmp_path), 15.0) == ""
+    monkeypatch.setattr(helpers, "find_exe", lambda name: None)
+    assert helpers.run_cmd(["gh", "pr", "list"], str(tmp_path), 15.0) == ""
+
+
+def test_claude_runner_restricted_mode(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen["argv"] = argv
+        return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(helpers, "find_claude", lambda: "/opt/claude")
+    monkeypatch.setattr(helpers.subprocess, "run", fake_run)
+    helpers.claude_runner(helpers.Call(prompt="P", stdin="", model="sonnet", timeout=5,
+                                       tools=("Read",), allowed=("Read",), restricted=True))
+    assert "--restricted" in seen["argv"]
+    helpers.claude_runner(helpers.Call(prompt="P", stdin="", model="haiku", timeout=5))
+    assert "--restricted" not in seen["argv"]
 
 
 def test_brief_needs_a_project_folder(tmp_path):

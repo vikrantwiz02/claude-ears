@@ -592,7 +592,8 @@ class Tracker:
 
         def run():
             b = helpers.build_brief(folder, title, self.api.runner, github=cfg.brief_github,
-                                    past_chats=past, past_meetings=meetings)
+                                    past_chats=past, past_meetings=meetings,
+                                    run_cmd=self.api.run_cmd)
             with self.lock:
                 self.brief = b
                 self.judged = {}
@@ -813,9 +814,11 @@ class Api:
     def __init__(self, deps: cli.Deps | None = None, runner: helpers.Runner = helpers.claude_runner,
                  projects: Path | None = None, poll: float = 0.5, translate_every: float = 3.0,
                  todo_every: float = 60.0, talk_every: float = 2.0, idle: float = 60.0,
-                 heartbeat: float = 15.0, request_wait: float = REQUEST_WAIT):
+                 heartbeat: float = 15.0, request_wait: float = REQUEST_WAIT,
+                 run_cmd=helpers.run_cmd):
         self.deps = deps or cli.Deps()
         self.runner = runner
+        self.run_cmd = run_cmd  # the brief's fixed git/gh commands
         self.projects = Path(projects) if projects else chats.projects_dir()
         self.poll_every = poll
         self.translate_every = translate_every

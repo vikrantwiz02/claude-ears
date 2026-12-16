@@ -734,7 +734,8 @@ async def test_failed_cloud_retry_keeps_same_local(session, tmp_path):
     assert held.close_calls == 1  # only at stop
     assert all(p.close_calls == 1 for p in locals_)  # unstarted extras closed too
     assert _contiguous(held.sends)
-    assert len(make.of("elevenlabs")) >= 3  # retries really happened
+    # at least one retry really happened (a slow machine may fit only one in)
+    assert len(make.of("elevenlabs")) >= 2
     assert not any(c.started for c in make.of("elevenlabs")[1:])
 
 

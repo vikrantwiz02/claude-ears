@@ -1,5 +1,5 @@
-"""`ears` command line: start, stop, status, attach, live, pause, resume, setup, daemon
-(internal)."""
+"""`ears` command line: start, stop, status, attach, live, pause, resume, setup, api (for
+the ears app), daemon (internal)."""
 
 import argparse
 import asyncio
@@ -574,6 +574,15 @@ def cmd_daemon(args, deps: Deps, run: Callable | None = None, get_key=keys.get) 
     return asyncio.run(amain())
 
 
+# --- api (for the ears app) -----------------------------------------------------
+
+
+def cmd_api(args, deps: Deps) -> int:
+    from ears import api
+
+    return api.main(out=deps.out)
+
+
 # --- entry ---------------------------------------------------------------------
 
 
@@ -589,6 +598,7 @@ def build_parser() -> argparse.ArgumentParser:
     at = sub.add_parser("attach")
     at.add_argument("--session-id")
     sub.add_parser("pause")
+    sub.add_parser("api")
     sub.add_parser("resume")
     lv = sub.add_parser("live")
     lv.add_argument("value", nargs="?", choices=["on", "off"])
@@ -604,7 +614,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"start": cmd_start, "stop": cmd_stop, "status": cmd_status, "attach": cmd_attach,
-            "live": cmd_live, "pause": cmd_pause, "resume": cmd_resume, "setup": cmd_setup,
+            "live": cmd_live, "pause": cmd_pause, "resume": cmd_resume, "api": cmd_api, "setup": cmd_setup,
             "daemon": cmd_daemon}
 
 

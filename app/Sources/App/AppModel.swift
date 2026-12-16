@@ -226,7 +226,9 @@ final class AppModel {
             if briefBuilding {
                 // Errors while a brief builds are about the brief (the server says nothing else then).
                 briefBuilding = false; briefTask?.cancel(); briefError = text
-            } else if summaryRequested && meeting.summary == nil && summaryError == nil {
+            } else if summaryRequested && meeting.summary == nil && summaryError == nil
+                        && text.lowercased().contains("summary") {
+                // Only errors about the summary end the wait; others go to the banner.
                 summaryTask?.cancel(); summaryError = text
             } else {
                 fail(text)

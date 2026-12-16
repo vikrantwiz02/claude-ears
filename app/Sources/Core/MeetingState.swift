@@ -130,7 +130,9 @@ public struct MeetingState: Equatable, Sendable {
             if a.isDone, a.variantOf == nil, a.isMeetingAnswer, let l = a.lineId, firstDone[l] == nil { firstDone[l] = a.eid }
         }
         if let i = answerIndex[a.eid], i < answers.count, answers[i].eid == a.eid {
-            if answers[i].isFinished && a.isThinking { return false }
+            // done and skipped are final; failed is not: a dropped ask goes back to thinking
+            // when another meeting window picks it up (contract v1.1).
+            if (answers[i].isDone || answers[i].state == "skipped") && a.isThinking { return false }
             answers[i] = a
             return false
         }

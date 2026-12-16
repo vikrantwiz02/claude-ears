@@ -350,6 +350,18 @@ class Mock:
         def done():
             if "(drop)" in text:  # contract v1.1: a dropped ask arrives as failed with a plain reason
                 ans.update({"state": "failed", "say": "The meeting window was busy, so this question was dropped. Ask again in a moment."})
+            elif "(retry)" in text and ans["state"] == "thinking" and not ans.get("_dropped"):
+                # contract v1.1: dropped first, then another meeting window picks it up
+                # (failed -> thinking -> done on the same eid)
+                ans.update({"state": "failed", "say": "Not sent: the meeting window did not pick it up.", "_dropped": True})
+                self.put_answer(ans)
+
+                def picked_up():
+                    ans.update({"state": "thinking", "say": ""})
+                    self.put_answer(ans)
+                    threading.Timer(0.4, lambda: self.locked(done)).start()
+                threading.Timer(0.4, lambda: self.locked(picked_up)).start()
+                return
             else:
                 ans.update({"state": "done", "say": say, "confidence": "high", "sources": src})
             self.put_answer(ans)

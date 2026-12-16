@@ -306,6 +306,19 @@ do {
     check(m.apply(.answer(done)) == .updatedAnswer(done), "answer update reported")
     m.apply(.answer(thinking))
     check(m.answer("e1")?.isDone == true && m.answer("e1")?.say == "Yes.", "done answer never goes back to thinking")
+    do {
+        // contract v1.1: a dropped ask goes back to thinking when another meeting window takes it
+        var k = MeetingState()
+        k.apply(.answer(Answer(eid: "d1", kind: "ask", state: "thinking")))
+        k.apply(.answer(Answer(eid: "d1", kind: "ask", state: "failed", say: "Not sent: the meeting window did not pick it up.")))
+        k.apply(.answer(Answer(eid: "d1", kind: "ask", state: "thinking")))
+        check(k.answer("d1")?.isThinking == true && k.answer("d1")?.failureReason == nil, "failed -> thinking is applied (picked up again)")
+        k.apply(.answer(Answer(eid: "d1", kind: "ask", state: "done", say: "Picked up.")))
+        check(k.answer("d1")?.say == "Picked up.", "then done arrives as usual")
+        k.apply(.answer(Answer(eid: "s1", lineId: "x", state: "skipped")))
+        k.apply(.answer(Answer(eid: "s1", lineId: "x", state: "thinking")))
+        check(k.answer("s1")?.state == "skipped", "skipped never goes back to thinking")
+    }
     m.apply(.answer(Answer(eid: "e2", kind: "variant", state: "done", say: "はい", variantOf: "e1", want: "ja")))
     m.apply(.answer(Answer(eid: "e3", kind: "ask", state: "done", say: "Recap")))
     m.apply(.answer(Answer(eid: "e4", state: "thinking")))
@@ -725,6 +738,20 @@ if let home = ProcessInfo.processInfo.environment["EARS_TEST_HOME"] {
         check(waitFor(10) {
             seen.value.contains { if case .answer(let a) = $0 { return a.eid == askVariant.value && a.state == "failed" && a.failureReason != nil } else { return false } }
         }, "a dropped rewrite arrives as failed with a plain reason")
+
+        // contract v1.1: a dropped ask picked up by another window: failed -> thinking -> done
+        let retryEid = Box<String?>(nil)
+        runAsync { let eid = try await client.ask("Recap the last 5 minutes (retry)"); retryEid.mutate { $0 = eid } }
+        check(waitFor(10) {
+            seen.value.contains { if case .answer(let a) = $0 { return a.eid == retryEid.value && a.isDone } else { return false } }
+        }, "a dropped then picked-up ask ends done")
+        do {
+            let states = seen.value.compactMap { e -> String? in if case .answer(let a) = e, a.eid == retryEid.value { return a.state } else { return nil } }
+            check(states == ["thinking", "failed", "thinking", "done"], "ask states arrive as thinking, failed, thinking, done; got \(states)")
+            var k = MeetingState()
+            for e in seen.value { k.apply(e) }
+            check(k.answer(retryEid.value)?.isDone == true && k.answer(retryEid.value)?.failureReason == nil, "the reducer follows it to done")
+        }
 
         // drop the stream: the connection must come back by itself
         runAsync {

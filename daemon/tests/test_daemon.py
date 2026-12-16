@@ -1117,3 +1117,25 @@ async def test_gap_fill_gets_configured_lang(session, tmp_path):
     final = [r for r in _rows(session) if r["status"] == "final"]
     assert final[0]["lang"] in ("en", "hi", "ja")
     assert final[0]["text"] == "Arigato, arigato."
+
+
+async def test_finals_get_ascii_punctuation_and_evidence_based_lang(session, tmp_path):
+    """Seen live: English with full-width punctuation tagged ja."""
+    mic = _wav(tmp_path / "mic.wav", [0.5, "en", 1.0, "ja", 1.0, "en", 1.0, "ja", 1.0])
+    make = Maker(whisper_local=_local(
+        ("Yeah，but they will be merged，right？", "ja"),
+        (JA, "ja"),
+        ("。OK。", "ja"),
+        ("kya hum isko kal tak finish kar sakte hain", "hi"),
+    ))
+    rc = await _run_until(
+        session, _capture("--hold", mic), make, lambda: len(_rows(session)) >= 4,
+    )
+    assert rc == 0
+    got = [(l.lang, l.text) for l in events.latest(session)]
+    assert got == [
+        ("en", "Yeah, but they will be merged, right?"),
+        ("ja", JA),
+        ("en", "OK."),
+        ("hi", "kya hum isko kal tak finish kar sakte hain"),
+    ]

@@ -551,9 +551,11 @@ class _Daemon:
         self.dirty.set()
 
     def clean(self, text: str, lang: str) -> tuple[str, str]:
-        """Engine output as stored: stray marks removed, language tag one the user
-        configured (engines sometimes say `it` for "Arigato" or `en` for Roman Hindi)."""
-        text = questions.strip_stray_marks(text)
+        """Engine output as stored: stray marks removed, full-width punctuation in
+        non-CJK lines made ASCII, language tag one the user configured (engines
+        sometimes say `it` for "Arigato", `en` for Roman Hindi or `ja` for English
+        written with full-width punctuation)."""
+        text = questions.normalize_punct(questions.strip_stray_marks(text))
         return text, questions.fix_lang(text, lang, self.hints)
 
     def add_pending(self, src: int, line: Line) -> None:

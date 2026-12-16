@@ -72,11 +72,41 @@ def _script_lang(text: str) -> str | None:
     return "hi" if _roman_hindi(text) else "en"
 
 
+# Words that only make sense in Hindi: one of them is enough to keep a line the
+# engine tagged hi as Hindi ("main kal aaunga"). Kept apart from the function words
+# above, which decide whether an untagged Latin line is Hindi.
+HINDI_EVIDENCE_WORDS = HINDI_FUNCTION_WORDS | frozenset(
+    "hoon hun ji kuch sab bahut bohot kaise kyun kyon kab kahan kaun kitna kitne yaar arre "
+    "chalo dekho aaunga jaunga karunga hoga hogi gaya gayi diya liya kiya sakta sakte sakti "
+    "nahi".split()
+)
+
+
+def _hindi_evidence(text: str) -> bool:
+    """Devanagari, or at least one Hindi word in Latin script (a capitalised word
+    inside a sentence is taken as a name)."""
+    if _DEVA.search(text):
+        return True
+    start = True
+    for m in re.finditer(r"[A-Za-z]+(?:'[A-Za-z]+)?|[.!?।]", text):
+        tok = m.group(0)
+        if tok in ".!?।":
+            start = True
+            continue
+        if tok.lower() in HINDI_EVIDENCE_WORDS and (start or not tok[0].isupper()):
+            return True
+        start = False
+    return False
+
+
 def fix_lang(text: str, lang: str, allowed: list[str]) -> str:
     """A language tag the user configured. A tag outside `allowed` is replaced by
     one chosen from the script (Devanagari -> hi, kana/kanji -> ja, Latin -> en, or
     hi for Roman Hindi); a Latin line tagged en that is clearly Roman Hindi becomes
-    hi. Correct tags, an empty `allowed` and text without letters keep the tag."""
+    hi. A line tagged ja needs kana or kanji, and one tagged hi needs Devanagari or
+    a Hindi word; without that evidence the tag is chosen from the script again
+    (English written with full-width punctuation comes back tagged ja). Correct
+    tags, an empty `allowed` and text without letters keep the tag."""
     if not allowed:
         return lang
     guess = _script_lang(text)
@@ -85,8 +115,38 @@ def fix_lang(text: str, lang: str, allowed: list[str]) -> str:
     if lang in allowed:
         if lang == "en" and guess == "hi" and "hi" in allowed:
             return "hi"
+        if lang == "ja" and not _JA.search(text) and guess in allowed:
+            return guess
+        if lang == "hi" and not _hindi_evidence(text):
+            redo = "ja" if guess == "ja" else "en"
+            if redo in allowed:
+                return redo
         return lang
     return guess if guess in allowed else allowed[0]
+
+
+# --- normalize_punct --------------------------------------------------------------
+
+# Full-width punctuation the engine sometimes puts into English lines.
+_FULL_WIDTH = {"，": ", ", "、": ", ", "？": "? ", "。": ". ", "！": "! ", "：": ": ",
+               "；": "; ", "（": " (", "）": ") ", "\u3000": " "}
+_CJK = re.compile(r"[぀-ヿ㐀-䶿一-鿿ｦ-ﾟ가-힯ᄀ-ᇿ豈-﫿]")
+
+
+def normalize_punct(text: str) -> str:
+    """In a line without kana, kanji or other CJK letters, full-width punctuation
+    becomes ASCII ("Yeah，but right？" -> "Yeah, but right?"), doubled spaces
+    collapse and punctuation left at the very start is dropped ("。OK。" -> "OK.").
+    Lines with CJK letters, and lines without full-width punctuation, are
+    returned unchanged."""
+    if not text or _CJK.search(text) or not any(c in _FULL_WIDTH for c in text):
+        return text
+    out = "".join(_FULL_WIDTH.get(c, c) for c in text)
+    out = re.sub(r"\s+([,.?!:;)])", r"\1", out)  # no space before closing marks
+    out = re.sub(r"\(\s+", "(", out)
+    out = " ".join(out.split())
+    out = re.sub(r"^[\s,.?!:;]+", "", out)  # orphan marks at the start
+    return out.strip()
 
 
 # --- strip_stray_marks ------------------------------------------------------------

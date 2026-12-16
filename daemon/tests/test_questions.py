@@ -178,6 +178,105 @@ def test_text_without_letters_keeps_tag():
     assert questions.fix_lang("...", "it", ALLOWED) == "it"
 
 
+# --- fix_lang: ja / hi tags need evidence (0.2.1) ------------------------------------
+# Real lines from a meeting: English written with full-width punctuation came back
+# tagged ja.
+
+
+@pytest.mark.parametrize("text", [
+    "Yeah，but they will be merged，right？",
+    "。OK。",
+    "Right。",
+    "Yeah, but they will be merged, right?",
+    "OK.",
+])
+def test_ja_tag_without_kana_or_kanji_becomes_en(text):
+    assert questions.fix_lang(text, "ja", ALLOWED) == "en"
+
+
+def test_ja_tag_on_roman_hindi_becomes_hi():
+    assert questions.fix_lang("kya hum isko kal tak finish kar sakte hain", "ja", ALLOWED) == "hi"
+
+
+@pytest.mark.parametrize("text", [
+    "来週の金曜日までにお願いします。",
+    "そうですね、OK。",
+    "クロード、締め切りはいつ？",
+    "OK、了解です",
+])
+def test_ja_tag_with_kana_or_kanji_stays(text):
+    assert questions.fix_lang(text, "ja", ALLOWED) == "ja"
+
+
+@pytest.mark.parametrize("text", [
+    "Yeah, but they will be merged, right?",
+    "OK.",
+    "Let's move the launch to next Friday.",
+])
+def test_hi_tag_without_hindi_evidence_becomes_en(text):
+    assert questions.fix_lang(text, "hi", ALLOWED) == "en"
+
+
+@pytest.mark.parametrize("text", [
+    "main kal aaunga",
+    "kya hum isko kal tak finish kar sakte hain",
+    "Haan, theek hai.",
+    "मैं कल meeting में join करूँगा",
+    "मैं कल आऊँगा",
+    "deploy kab hoga?",
+])
+def test_hi_tag_with_hindi_evidence_stays(text):
+    assert questions.fix_lang(text, "hi", ALLOWED) == "hi"
+
+
+def test_ja_tag_on_devanagari_becomes_hi():
+    assert questions.fix_lang("मैं कल आऊँगा", "ja", ALLOWED) == "hi"
+
+
+def test_evidence_rule_respects_configured_languages():
+    assert questions.fix_lang("Right。", "ja", ["ja", "hi"]) == "ja"  # en not configured
+
+
+# --- normalize_punct -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("Yeah，but they will be merged，right？", "Yeah, but they will be merged, right?"),
+    ("。OK。", "OK."),
+    ("Right。", "Right."),
+    ("Wait！Really？Yes。", "Wait! Really? Yes."),
+    ("Note：the plan；then go", "Note: the plan; then go"),
+    ("the build（nightly）passed", "the build (nightly) passed"),
+    ("two\u3000spaces  here", "two spaces here"),
+    ("，，Hello，", "Hello,"),
+    ("。", ""),
+])
+def test_full_width_punctuation_becomes_ascii_in_non_cjk_lines(raw, want):
+    assert questions.normalize_punct(raw) == want
+
+
+@pytest.mark.parametrize("text", [
+    "来週の金曜日までにお願いします。",
+    "そうですね、OK。",
+    "クロード、締め切りはいつ？",
+    "OK、了解です（たぶん）",
+    "Plain ASCII line, nothing to do.",
+    "...so anyway",
+    "मैं कल आऊँगा, ठीक है?",
+    "",
+])
+def test_cjk_and_ascii_lines_untouched(text):
+    assert questions.normalize_punct(text) == text
+
+
+def test_question_detection_sees_normalised_text():
+    raw = "Yeah，but they will be merged，right？"
+    assert questions.classify(line(questions.normalize_punct(raw)), WAKE) == "question"
+    assert questions.classify(line("Is the build green？"), WAKE) == "question"
+    assert questions.classify(line(questions.normalize_punct("Is the build green？")), WAKE) == \
+        "question"
+
+
 # --- strip_stray_marks -----------------------------------------------------------------
 
 

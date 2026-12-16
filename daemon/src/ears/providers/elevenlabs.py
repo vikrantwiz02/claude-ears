@@ -25,6 +25,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from ears.providers.base import Final, ProviderError
+from ears.vad import HANGOVER_S, PREROLL_S
 
 log = logging.getLogger("ears.elevenlabs")
 
@@ -52,12 +53,12 @@ WATCH_EVERY = 0.25  # s between checks for a quiet socket
 BOUNDARY_SLACK_S = 0.3
 WORD_TIME_SLACK_S = 0.5  # word time past the audio sent on its socket: log it
 # Seen live: the first partial comes about 0.8 s into speech, then partials every
-# 0.2-0.4 s, and the commit about 1.5 s into silence; with the 2.0 s hangover a
-# healthy socket leaves at most about 0.5-1 s of sent audio unanswered. More than
-# this and the service may never have heard it: hanging up quietly, or taking its
-# close as idle, would lose that speech, so it is a network error (the daemon
-# replays).
-UNANSWERED_MAX_S = 2.0
+# 0.2-0.4 s, and the commit about 1.5 s into silence. A run the gate opened for
+# with no words in it (a cough, a click) may get no answer at all: pre-roll plus
+# hangover. More unanswered audio than that plus a second and the service may
+# never have heard it: hanging up quietly, or taking its close as idle, would
+# lose that speech, so it is a network error (the daemon replays).
+UNANSWERED_MAX_S = PREROLL_S + HANGOVER_S + 1.0
 
 # ElevenLabs returns ISO 639-3 codes for batch; we store ISO 639-1 where one exists.
 _ISO3_TO_ISO1 = {
@@ -381,7 +382,8 @@ class _Conn:
         self.idle_closed = False  # ended while quiet (by the service, or retired by us)
         self.retired = False  # we hung up because it was quiet
         self.late_warned = False  # logged a word time past the audio sent
-        self.sent_at_rx = 0.0  # tmap.sent_s when the service last sent us anything
+        self.wire_s = 0.0  # seconds of audio actually sent (held-back chunk excluded)
+        self.sent_at_rx = 0.0  # wire_s when the service last sent us anything
         self.closer: asyncio.Task | None = None
 
 
@@ -477,7 +479,7 @@ class ElevenLabsLive:
 
     def _unanswered(self, conn: _Conn) -> float:
         """Seconds of audio sent since the service last sent us anything."""
-        return conn.tmap.sent_s - conn.sent_at_rx
+        return conn.wire_s - conn.sent_at_rx
 
     async def _unheard(self, conn: _Conn) -> bool:
         """A quiet socket with too much audio unanswered: report it as lost (the
@@ -490,6 +492,7 @@ class ElevenLabsLive:
         self._fail(ProviderError(f"elevenlabs did not answer the last {lost:.1f} s of audio",
                                  kind="network"))
         conn.closer = asyncio.create_task(conn.ws.close())  # the reader then ends
+        conn.closer.add_done_callback(lambda t: t.cancelled() or t.exception())
         return True
 
     def _quiet_for(self, conn: _Conn) -> float:
@@ -536,7 +539,7 @@ class ElevenLabsLive:
         try:
             async for raw in conn.ws:
                 self._last_rx = loop.time()
-                conn.sent_at_rx = conn.tmap.sent_s
+                conn.sent_at_rx = conn.wire_s
                 try:
                     msg = json.loads(raw)
                 except ValueError:
@@ -646,6 +649,7 @@ class ElevenLabsLive:
             "commit": commit,
             "sample_rate": SAMPLE_RATE,
         }
+        conn.wire_s += len(pcm) / 2 / SAMPLE_RATE  # before: an answer can't beat the send
         try:
             await conn.ws.send(json.dumps(msg))
         except ConnectionClosed:
@@ -756,5 +760,10 @@ class ElevenLabsLive:
             except Exception:
                 pass
             conn.reader = None
+        if conn is not None and conn.closer is not None:  # our own hang-up of a deaf socket
+            try:
+                await asyncio.wait_for(conn.closer, 3)
+            except Exception:
+                pass
         self._conn = None
         await self._end()

@@ -994,17 +994,66 @@ async def test_unanswered_audio_is_not_retired_quietly(fast_retire):
     assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
 
 
-async def test_three_seconds_unanswered_is_an_error(fast_retire):
-    """A healthy socket answers within about 1 s of speech (first partial ~0.8 s in,
-    then every 0.2-0.4 s, commit 1.5 s into silence): 3 s with no answer is lost."""
+def test_unanswered_limit_follows_the_gate():
+    from ears import vad
+
+    assert el.UNANSWERED_MAX_S == pytest.approx(vad.PREROLL_S + vad.HANGOVER_S + 1.0)
+
+
+async def test_three_seconds_unanswered_is_tolerated(fast_retire):
+    """Under the limit (pre-roll + hangover + 1 s = 3.5 s): a quiet retire."""
     async with DeafServer() as srv:
         p = ElevenLabsLive(SECRET, url=srv.url)
         await p.start([])
+        collect = asyncio.create_task(_collect(p))
         await p.send(b"\x01\x00" * 16000 * 3, 0.0)
-        got = await asyncio.wait_for(_collect(p), 5)
-        assert not p._conn.retired
+        await asyncio.sleep(0.6)
+        assert p._conn.retired and p._error is None
         await p.close()
+        assert await asyncio.wait_for(collect, 5) == []
+
+
+async def test_four_seconds_unanswered_is_an_error(fast_retire):
+    async with DeafServer() as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 16000 * 4, 0.0)
+        got = await asyncio.wait_for(_collect(p), 5)
+        conn = p._conn
+        assert not conn.retired
+        await p.close()
+        assert conn.closer is not None and conn.closer.done()  # collected, not left behind
     assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
+
+
+async def test_wordless_run_after_the_last_answer_retires_quietly(fast_retire):
+    """A cough or click opens the gate: 0.5 s pre-roll + 2 s hangover the service
+    may never answer. That is a healthy socket."""
+    answered = {"n": 0}
+
+    async def script(ws, received):
+        try:
+            async for raw in ws:
+                answered["n"] += 1
+                if answered["n"] <= 10:  # answers the first second of audio only
+                    await ws.send(json.dumps({"message_type": "partial_transcript", "text": ""}))
+        except websockets.ConnectionClosed:
+            pass
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        collect = asyncio.create_task(_collect(p))
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        await asyncio.sleep(0.1)
+        for k in range(25):  # the wordless run, paced so answers land in order
+            await p.send(b"\x01\x00" * 1600, 10.0 + k / 10)
+            await asyncio.sleep(0.01)
+        assert p._unanswered(p._conn) > 2.0  # more than the old 2 s limit
+        await asyncio.sleep(0.6)
+        assert p._conn.retired and p._error is None
+        await p.close()
+        assert await asyncio.wait_for(collect, 5) == []
 
 
 async def test_send_after_unanswered_audio_raises(fast_retire, monkeypatch):

@@ -196,6 +196,11 @@ public struct Answer: Codable, Equatable, Sendable, Identifiable {
     }
 
     public var isThinking: Bool { state == "thinking" }
+    /// Why a failed answer failed (a dropped ask or rewrite carries a plain sentence in `say`).
+    public var failureReason: String? {
+        let s = say.trimmingCharacters(in: .whitespacesAndNewlines)
+        return state == "failed" && !s.isEmpty ? s : nil
+    }
     public var isDone: Bool { state == "done" }
     public var isFinished: Bool { state != "thinking" }
     /// Answers to something said in the meeting (not typed asks, not rewrites).
@@ -467,4 +472,14 @@ public enum JSONValue: Codable, Equatable, Sendable {
     }
 
     public static func strings(_ list: [String]) -> JSONValue { .array(list.map { .string($0) }) }
+}
+
+/// "Hide from screen sharing" is decided on this Mac: the app's own setting is the truth.
+/// On connect the app pushes it to the server instead of adopting the server's value, so
+/// a server that remembers "visible" can never make the panel capturable on its own.
+public enum SharingSync {
+    /// The value to push to the server, or nil when both already agree.
+    public static func onConnect(local: Bool, server: Bool) -> Bool? {
+        local == server ? nil : local
+    }
 }

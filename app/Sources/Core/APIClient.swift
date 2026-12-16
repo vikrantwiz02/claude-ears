@@ -39,7 +39,7 @@ public final class APIClient: Sendable {
     public init(endpoint: Endpoint) {
         self.endpoint = endpoint
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForRequest = 90  // each request sets its own, shorter where it can
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.connectionProxyDictionary = [:]  // never route 127.0.0.1 through a proxy
         session = URLSession(configuration: cfg)
@@ -73,8 +73,14 @@ public final class APIClient: Sendable {
         return data
     }
 
+    /// Stop waits for the recorder to flush (up to about 40 s on the server), and summary
+    /// and brief do work inline: 90 s for those, 15 s for everything else.
+    public static func timeout(for path: String) -> TimeInterval {
+        ["/stop", "/summary", "/brief"].contains(path) ? 90 : 15
+    }
+
     func send(_ method: String, _ path: String, body: JSONValue? = nil) async throws -> Data {
-        let req = try request(method, path, body: body)
+        let req = try request(method, path, body: body, timeout: Self.timeout(for: path))
         let data: Data, response: URLResponse
         do {
             (data, response) = try await session.data(for: req)

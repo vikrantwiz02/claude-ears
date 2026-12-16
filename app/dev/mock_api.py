@@ -76,7 +76,8 @@ def build_script(me):
         {"t": 24, "who": "Others-1", "text": "Jun, can you check with the founder?", "fixes": [{"from": "June", "to": "Jun"}]},
         {"t": 27, "who": "Others-1", "text": f"{me}, can you also review #1373 by Friday?", "q": True,
          "todo": {"text": "Review PR #1373", "owner": "You", "due": "Fri"},
-         "dup": "Sure, Friday works for #1373 (second window).", "a": {
+         "dup": "Sure, Friday works for #1373 (second window).",
+         "resend": "Yes, I can review #1373 by Friday morning.", "a": {
              "confidence": "unsure",
              "say": "Yes, I can review #1373 by Friday.",
              "detail": "Yes, I'll review #1373 by Friday. If it touches the onboarding code I'll look at it first thing tomorrow.",
@@ -257,13 +258,13 @@ class Mock:
                     self.emit("nudge", {"text": "Before it ends: you haven't mentioned the #161 blocker from your brief.",
                                         "key": key})
             if s.get("a") and self.live and s["who"] != "You":
-                self.answer_question(line, s["a"])
+                self.answer_question(line, s["a"], resend=s.get("resend"))
                 if s.get("dup"):  # a second meeting window answers the same question, later
                     self.answer_question(line, dict(s["a"], say=s["dup"]), delay=4.0)
 
         self.later(0.8, finalize)
 
-    def answer_question(self, line, a, delay=2.5):
+    def answer_question(self, line, a, delay=2.5, resend=None):
         eid = self.next_id("e")
         ans = {"eid": eid, "line_id": line["id"], "t": line["t"], "speaker": line["speaker"],
                "question": line["text"], "question_tr": line.get("tr"), "kind": "question", "state": "thinking",
@@ -273,6 +274,11 @@ class Mock:
         def done():
             ans.update({"state": "done", "say": a["say"], "confidence": a["confidence"], "sources": a["sources"]})
             self.put_answer(ans)
+            if resend:  # contract v1.1: the same eid re-sent as done replaces the earlier content
+                def again():
+                    ans.update({"say": resend})
+                    self.put_answer(ans)
+                self.later(3.0, again)
         self.later(delay, done)
 
     def put_answer(self, ans):
@@ -342,7 +348,10 @@ class Mock:
         src = [{"kind": "meeting", "label": "meeting", "detail": "The transcript of this meeting so far."}]
 
         def done():
-            ans.update({"state": "done", "say": say, "confidence": "high", "sources": src})
+            if "(drop)" in text:  # contract v1.1: a dropped ask arrives as failed with a plain reason
+                ans.update({"state": "failed", "say": "The meeting window was busy, so this question was dropped. Ask again in a moment."})
+            else:
+                ans.update({"state": "done", "say": say, "confidence": "high", "sources": src})
             self.put_answer(ans)
         threading.Timer(1.0 / max(self.speed, 0.1) + 0.3, lambda: self.locked(done)).start()
         return eid
@@ -352,7 +361,8 @@ class Mock:
         if not orig:
             raise ApiError(404, "That answer is not in this meeting.")
         a = orig.get("_a", {})
-        text = a.get(want) or (a.get("say") if want == "en" else None) or orig["say"]
+        # Only scripted answers have rewrites; others are dropped like the real channel does.
+        text = a.get(want) or (a.get("say") if want == "en" else None)
         new = self.next_id("e")
         ans = {"eid": new, "line_id": orig["line_id"], "t": orig["t"], "speaker": orig["speaker"],
                "question": orig["question"], "question_tr": orig.get("question_tr"), "kind": "variant",
@@ -361,7 +371,10 @@ class Mock:
         self.put_answer(ans)
 
         def done():
-            ans.update({"state": "done", "say": text})
+            if text:
+                ans.update({"state": "done", "say": text})
+            else:  # contract v1.1: a dropped rewrite arrives as failed with a plain reason
+                ans.update({"state": "failed", "say": "The meeting window did not take the rewrite in time. Try again."})
             self.put_answer(ans)
         threading.Timer(0.9, lambda: self.locked(done)).start()
         return new

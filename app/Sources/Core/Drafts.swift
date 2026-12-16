@@ -36,11 +36,25 @@ public enum Drafts {
         return "\(parts[0])/\(parts[1])"
     }
 
-    /// The GitHub repo of a folder (its own .git/config), or nil.
+    /// The GitHub repo of a folder (its own .git/config, or the main repo's config for a
+    /// git worktree, where .git is a file naming the gitdir), or nil.
     public static func githubRepo(folder: String?) -> String? {
         guard let folder, !folder.isEmpty else { return nil }
-        let cfg = URL(fileURLWithPath: folder).appendingPathComponent(".git/config")
-        guard let text = try? String(contentsOf: cfg, encoding: .utf8) else { return nil }
+        let dotGit = URL(fileURLWithPath: folder).appendingPathComponent(".git")
+        var gitDir = dotGit
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dotGit.path, isDirectory: &isDir) else { return nil }
+        if !isDir.boolValue {
+            guard let text = try? String(contentsOf: dotGit, encoding: .utf8),
+                  let line = text.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("gitdir:") }) else { return nil }
+            let path = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+            gitDir = URL(fileURLWithPath: path, relativeTo: URL(fileURLWithPath: folder, isDirectory: true)).standardizedFileURL
+            if let common = try? String(contentsOf: gitDir.appendingPathComponent("commondir"), encoding: .utf8) {
+                let c = common.trimmingCharacters(in: .whitespacesAndNewlines)
+                gitDir = URL(fileURLWithPath: c, relativeTo: gitDir.appendingPathComponent("x")).standardizedFileURL
+            }
+        }
+        guard let text = try? String(contentsOf: gitDir.appendingPathComponent("config"), encoding: .utf8) else { return nil }
         return githubRepo(gitConfig: text)
     }
 

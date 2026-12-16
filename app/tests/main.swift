@@ -185,6 +185,10 @@ do {
     check(r.value(forHTTPHeaderField: "Authorization") == "Bearer tok-123", "bearer token header")
     check(r.value(forHTTPHeaderField: "Content-Type") == "application/json" && r.httpMethod == "POST", "JSON POST")
     check(r.value(forHTTPHeaderField: "Origin") == nil, "no Origin header (the API refuses it)")
+    check(APIClient.timeout(for: "/stop") == 90 && APIClient.timeout(for: "/summary") == 90 && APIClient.timeout(for: "/brief") == 90,
+          "slow endpoints get 90 s")
+    check(APIClient.timeout(for: "/ask") == 15 && APIClient.timeout(for: "/state") == 15 && APIClient.timeout(for: "/start") == 15,
+          "other endpoints get 15 s")
     let body = try JSONSerialization.jsonObject(with: r.httpBody ?? Data()) as? [String: String]
     check(body == ["text": "hi"], "body encoded")
 } catch { check(false, "request building threw \(error)") }
@@ -221,7 +225,14 @@ do { _ = try Discovery.readEndpoint(home: tmpHome) } catch let e as DiscoveryErr
 try? Data(#"{"port": 5555, "token": "abc", "pid": \#(getpid()), "version": "0.4.0"}"#.utf8).write(to: Discovery.apiFile(home: tmpHome))
 let found = try? Discovery.readEndpoint(home: tmpHome)
 check(found == Endpoint(port: 5555, token: "abc", pid: getpid(), version: "0.4.0"), "api.json read")
-check(Discovery.liveEndpoint(home: tmpHome) != nil, "own pid counts as alive")
+check(Discovery.liveEndpoint(home: tmpHome) == nil, "a live pid that is not an ears api process is a stale file")
+check(Discovery.isEarsAPI(command: "/Users/me/.claude-ears/venv/bin/python -P -m ears.cli api"), "the real server's command line")
+check(Discovery.isEarsAPI(command: "/bin/bash /x/bin/ears api"), "bin/ears api before exec")
+check(Discovery.isEarsAPI(command: "/opt/homebrew/bin/python3 app/dev/mock_api.py --home /tmp/h"), "the dev mock")
+check(!Discovery.isEarsAPI(command: "/usr/bin/vim notes-ears-api.txt") && !Discovery.isEarsAPI(command: "")
+      && !Discovery.isEarsAPI(command: "/x/python -m ears.cli start"), "other processes are not the server")
+check(Discovery.processCommand(getpid())?.contains("selftest") == true, "ps reports a process's command line")
+check(Discovery.processCommand(999_999_9) == nil, "no command for a dead pid")
 check(Discovery.pidAlive(getpid()) && Discovery.pidAlive(1) && !Discovery.pidAlive(0) && !Discovery.pidAlive(-5), "pidAlive")
 check(!Discovery.pidAlive(99_999_9), "unused pid is dead")
 try? Data(#"{"port": 5555, "token": "abc", "pid": 999999}"#.utf8).write(to: Discovery.apiFile(home: tmpHome))
@@ -360,7 +371,11 @@ do {
     check(abs(m.elapsed(since: t0, now: t0.addingTimeInterval(5)) - 15) < 0.001, "timer runs while recording")
     st.paused = true
     m.apply(.status(st))
-    check(m.elapsed(since: t0, now: t0.addingTimeInterval(5)) == 10, "timer holds while paused")
+    check(abs(m.elapsed(since: t0, now: t0.addingTimeInterval(5)) - 15) < 0.001,
+          "timer keeps running while paused (the server's elapsed includes paused time, so no jump on resume)")
+    st.recording = false
+    m.apply(.status(st))
+    check(m.elapsed(since: t0, now: t0.addingTimeInterval(5)) == 10, "timer holds once stopped")
 }
 
 do {
@@ -395,6 +410,18 @@ do {
     let ask = Answer(eid: "k", lineId: nil, kind: "ask", state: "done")
     m.apply(.answer(ask))
     check(!m.isDuplicate(ask) && m.history.count == 2, "answers without a line are never duplicates")
+    var again = d2; again.say = "second window, corrected"; again.confidence = "high"
+    m.apply(.answer(again))
+    check(m.answer("w2")?.say == "second window, corrected" && m.primaryAnswer(line: "q1") == "w2" && m.history.first(where: { $0.eid == "w2" })?.say == again.say,
+          "a re-sent done replaces the earlier content and the chosen answer stays chosen")
+    var lateDup = d1; lateDup.say = "first window, re-sent"
+    m.apply(.answer(lateDup))
+    check(m.primaryAnswer(line: "q1") == "w2" && m.isDuplicate(lateDup), "a re-sent done of the hidden duplicate stays hidden")
+    let dropped = Answer(eid: "k2", kind: "ask", state: "failed", say: "The meeting window did not take the question in time.")
+    m.apply(.answer(Answer(eid: "k2", kind: "ask", state: "thinking")))
+    m.apply(.answer(dropped))
+    check(m.answer("k2")?.state == "failed" && m.answer("k2")?.failureReason == dropped.say, "a dropped ask arrives as failed with a reason")
+    check(Answer(eid: "z", state: "failed").failureReason == nil, "failed without a reason")
     var f = LiveFocus()
     f.receive(a1)
     f.replace("w1", with: "w2")
@@ -510,6 +537,18 @@ do {
     check(Drafts.githubRepo(gitConfig: "[remote \"origin\"]\n url = https://gitlab.com/me/x.git\n") == nil, "non-GitHub remote")
     check(Drafts.githubRepo(gitConfig: "[remote \"origin\"]\n url = https://github.com/me/x/y/z\n") == nil, "odd path refused")
     check(Drafts.githubRepo(gitConfig: "[remote \"origin\"]\n url = https://github.com/me/x;rm\n") == nil, "odd characters refused")
+    do {
+        // a git worktree: .git is a file pointing into the main repo's .git/worktrees/<name>
+        let main = tmpHome.appendingPathComponent("repo/.git", isDirectory: true)
+        let wt = main.appendingPathComponent("worktrees/feature", isDirectory: true)
+        try FileManager.default.createDirectory(at: wt, withIntermediateDirectories: true)
+        try Data("[remote \"origin\"]\n url = git@github.com:me/wt-repo.git\n".utf8).write(to: main.appendingPathComponent("config"))
+        try Data("../..\n".utf8).write(to: wt.appendingPathComponent("commondir"))
+        let folder = tmpHome.appendingPathComponent("feature", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("gitdir: \(wt.path)\n".utf8).write(to: folder.appendingPathComponent(".git"))
+        check(Drafts.githubRepo(folder: folder.path) == "me/wt-repo", "GitHub repo of a git worktree")
+    } catch { check(false, "worktree setup threw \(error)") }
     let url = Drafts.githubIssueURL(repo: "me/shop-web", title: "Review PR #1373 & more", body: "Due: Fri")
     check(url?.host == "github.com" && url?.path == "/me/shop-web/issues/new", "issue URL path")
     let items = URLComponents(url: url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
@@ -524,6 +563,35 @@ do {
     let md = Drafts.summaryMarkdown(Summary(decided: ["A"], openQuestions: [], todos: [Todo(id: "1", text: "T", owner: "You", due: "Fri", done: true)],
                                             followUp: FollowUp(text: "Hi")), title: "Standup")
     check(md == "# Standup\n\n## Decided\n- A\n\n## To-dos\n- [x] T (You, due Fri)\n\n## Follow-up draft\nHi\n", "summary markdown, got \(md)")
+}
+
+// MARK: - Hide from screen sharing: the app's setting wins
+
+check(SharingSync.onConnect(local: true, server: false) == true, "hidden here, visible on the server: push hidden, never adopt visible")
+check(SharingSync.onConnect(local: false, server: true) == false, "the user chose visible here: push that choice")
+check(SharingSync.onConnect(local: true, server: true) == nil && SharingSync.onConnect(local: false, server: false) == nil,
+      "nothing to push when they agree")
+
+// MARK: - Login-shell PATH probe (bounded, never hangs)
+
+do {
+    let done = Box<String??>(nil)
+    Task.detached { let p = await ShellPath.probe(shell: "/bin/sh", timeout: 3); done.mutate { $0 = .some(p) } }
+    check(waitFor(5) { done.value != nil }, "probe of a normal shell returns")
+    check(done.value??.contains("/usr/bin") == true, "the shell's PATH is read")
+
+    // a profile that leaves a background process holding stdout open
+    let script = tmpHome.appendingPathComponent("stuck-shell.sh")
+    try? Data("#!/bin/sh\n(sleep 30) &\nsleep 30\n".utf8).write(to: script)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    let stuck = Box<String??>(nil)
+    let t0 = Date()
+    Task.detached { let p = await ShellPath.probe(shell: script.path, timeout: 1); stuck.mutate { $0 = .some(p) } }
+    check(waitFor(4) { stuck.value != nil }, "a stuck shell gives up after the timeout")
+    check(stuck.value == .some(nil) && Date().timeIntervalSince(t0) < 3.5, "a stuck shell yields no PATH, within the bound")
+    let fb = ShellPath.fallback(home: "/Users/me")
+    check(fb == "/opt/homebrew/bin:/usr/local/bin:/Users/me/.local/bin:/usr/bin:/bin", "fixed fallback PATH, got \(fb)")
+    check(ShellPath.merge(probed: "/a:/usr/bin", home: "/Users/me").hasPrefix("/a:/usr/bin:/opt/homebrew/bin"), "probed PATH first, then the fixed dirs, no repeats")
 }
 
 // MARK: - Integration against the mock API
@@ -643,6 +711,21 @@ if let home = ProcessInfo.processInfo.environment["EARS_TEST_HOME"] {
             }, "POST /variant rewrite arrives linked to the original")
         } else { check(false, "no question answer to rewrite") }
 
+        // contract v1.1: a dropped ask and a dropped rewrite arrive as failed answers with a reason
+        let dropEid = Box<String?>(nil)
+        let askVariant = Box<String?>(nil)
+        runAsync {
+            let eid = try await client.ask("Will this be dropped? (drop)")
+            dropEid.mutate { $0 = eid }
+            if let recap = askEid.value { askVariant.mutate { $0 = nil }; let v = try await client.variant(eid: recap, want: "hi"); askVariant.mutate { $0 = v } }
+        }
+        check(waitFor(10) {
+            seen.value.contains { if case .answer(let a) = $0 { return a.eid == dropEid.value && a.state == "failed" && a.failureReason != nil } else { return false } }
+        }, "a dropped ask arrives as failed with a plain reason")
+        check(waitFor(10) {
+            seen.value.contains { if case .answer(let a) = $0 { return a.eid == askVariant.value && a.state == "failed" && a.failureReason != nil } else { return false } }
+        }, "a dropped rewrite arrives as failed with a plain reason")
+
         // drop the stream: the connection must come back by itself
         runAsync {
             var r = try client.request("POST", "/_dev/drop", body: .object([:]))
@@ -663,9 +746,18 @@ if let home = ProcessInfo.processInfo.environment["EARS_TEST_HOME"] {
                 return Dictionary(grouping: answers.filter { $0.isDone && $0.isMeetingAnswer }, by: { $0.lineId ?? "" }).values
                     .contains { Set($0.map(\.eid)).count > 1 }
             }, "a duplicate answer for one question arrives")
+            check(waitFor(20) {
+                let dones = seen.value.compactMap { e -> Answer? in if case .answer(let a) = e, a.isDone { return a } else { return nil } }
+                return Dictionary(grouping: dones, by: \.eid).values.contains { Set($0.map(\.say)).count > 1 }
+            }, "an answer is re-sent as done with new content")
             for e in seen.value { m.apply(e) }
             let lineIds = m.history.compactMap(\.lineId)
             check(Set(lineIds).count == lineIds.count, "history shows one answer per question line")
+            let resent = seen.value.compactMap { e -> Answer? in if case .answer(let a) = e, a.isDone { return a } else { return nil } }
+            if let last = Dictionary(grouping: resent, by: \.eid).values.first(where: { Set($0.map(\.say)).count > 1 })?.last {
+                check(m.answer(last.eid)?.say == last.say, "the re-sent content replaces the earlier one")
+                if let l = last.lineId { check(m.primaryAnswer(line: l) == last.eid, "the re-sent answer stays the one shown") }
+            }
         }
 
         runAsync {

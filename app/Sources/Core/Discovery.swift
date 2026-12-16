@@ -109,10 +109,41 @@ public enum Discovery {
         return err == 0
     }
 
-    /// `api.json` that points at a live server, or nil.
+    /// `api.json` that points at a live `ears api` server, or nil. A pid that now belongs
+    /// to another process (after a crash or restart) makes the file stale.
     public static func liveEndpoint(home: URL) -> Endpoint? {
-        guard let ep = try? readEndpoint(home: home), pidAlive(ep.pid) else { return nil }
+        guard let ep = try? readEndpoint(home: home), pidAlive(ep.pid),
+              let cmd = processCommand(ep.pid), isEarsAPI(command: cmd) else { return nil }
         return ep
+    }
+
+    /// The command line of a process (`ps -o command= -p <pid>`), or nil if there is none.
+    public static func processCommand(_ pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-o", "command=", "-p", String(pid)]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        let cmd = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return cmd.isEmpty ? nil : cmd
+    }
+
+    /// True for the API server: `python … -m ears.cli api`, `bin/ears api` (before its exec),
+    /// or the dev mock (`app/dev/mock_api.py`).
+    public static func isEarsAPI(command: String) -> Bool {
+        let words = command.split(separator: " ").map(String.init)
+        guard let i = words.firstIndex(where: { $0 == "ears.cli" || $0.hasSuffix("/bin/ears") || $0 == "ears" }),
+              i + 1 < words.count else {
+            return words.contains { $0.hasSuffix("/mock_api.py") || $0 == "mock_api.py" }
+        }
+        return words[i + 1] == "api"
     }
 
     /// The plugin root: `EARS_PLUGIN_ROOT`, else the newest version folder in the

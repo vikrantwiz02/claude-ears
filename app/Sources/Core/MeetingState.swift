@@ -181,9 +181,11 @@ public struct MeetingState: Equatable, Sendable {
 
     public var openTodoCount: Int { todos.filter { !$0.done }.count }
 
-    /// Local timer value: `elapsed` plus the time since that status arrived.
+    /// Local timer value: `elapsed` plus the time since that status arrived. The server's
+    /// `elapsed` counts paused time too, so the clock keeps running while paused (and does
+    /// not jump on resume); it stops when the recording stops.
     public func elapsed(since received: Date, now: Date = Date()) -> Double {
-        guard status.recording, !status.paused else { return status.elapsed }
+        guard status.recording else { return status.elapsed }
         return status.elapsed + max(0, now.timeIntervalSince(received))
     }
 }

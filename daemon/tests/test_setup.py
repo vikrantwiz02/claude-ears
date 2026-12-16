@@ -362,3 +362,30 @@ def test_corrupt_download_line(ready, root):
     c = [c for c in setup.checks(make_env(root, download=download), install=True)
          if c.name == "Whisper model"][0]
     assert not c.ok and "checksum" in c.message and "again" in c.message
+
+
+# --- a recording started from the ears app (0.4) ------------------------------------------
+
+
+def test_ears_app_is_a_known_responsible_app():
+    assert setup.terminal_app("ears.app") == "ears"
+
+
+@pytest.mark.parametrize("term,env", [("ears.app", {}), (None, {"EARS_RESPONSIBLE_APP": "ears"}),
+                                      ("vscode", {"EARS_RESPONSIBLE_APP": "ears"})])
+def test_permission_fix_for_the_ears_app(monkeypatch, term, env):
+    monkeypatch.delenv("EARS_RESPONSIBLE_APP", raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert setup.permission_fix(2, term) == (
+        "Microphone permission is off. Allow ears in System Settings > Privacy & Security > "
+        "Microphone, then press Start in ears again.")
+    assert setup.permission_fix(3, term) == (
+        "Screen & System Audio Recording permission is off. Allow ears in System Settings > "
+        "Privacy & Security > Screen & System Audio Recording, then press Start in ears again.")
+
+
+def test_permission_fix_from_a_terminal_still_says_listen_setup(monkeypatch):
+    monkeypatch.delenv("EARS_RESPONSIBLE_APP", raising=False)
+    msg = setup.permission_fix(2, "vscode")
+    assert "Allow Visual Studio Code" in msg and msg.endswith("then run /listen setup again.")

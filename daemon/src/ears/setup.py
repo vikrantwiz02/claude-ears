@@ -48,6 +48,7 @@ TERMINAL_NAMES = {
     "WezTerm": "WezTerm",
     "Hyper": "Hyper",
     "tmux": "your terminal app (the one running tmux)",
+    "ears.app": "ears",  # the ears app starts its server with TERM_PROGRAM=ears.app
 }
 
 
@@ -333,14 +334,17 @@ def _key_or_local(env: Env, cfg: config.Config, local: bool) -> Check:
 
 
 def permission_fix(rc: int, term_program: str | None) -> str:
-    app = terminal_app(term_program)
+    # a recording started from the ears app: macOS asks about ears, not a terminal
+    from_app = term_program == "ears.app" or bool(os.environ.get("EARS_RESPONSIBLE_APP"))
+    app = "ears" if from_app else terminal_app(term_program)
+    then = "then press Start in ears again." if from_app else "then run /listen setup again."
     if rc == 2:
         return (f"Microphone permission is off. Allow {app} in System Settings > "
-                "Privacy & Security > Microphone, then run /listen setup again.")
+                f"Privacy & Security > Microphone, {then}")
     if rc == 3:
         return (f"Screen & System Audio Recording permission is off. Allow {app} in "
                 "System Settings > Privacy & Security > Screen & System Audio Recording, "
-                "then run /listen setup again.")
+                f"{then}")
     if rc == 4:
         return f"ears-capture says this Mac is not supported (needs macOS {MIN_MACOS}+ on Apple Silicon)."
     return "ears-capture could not check permissions. Run `ears-capture --probe` and read the error."

@@ -39,16 +39,30 @@ is committed while audio still flows). Config `cloud_speech_only` (default true)
 
 - Time base: word times count only audio received on the connection. The client
   records, per connection, where each run of sent audio starts in session time
-  (`TimeMap`) and maps every word's start and end through it.
-- Idle sockets: with no free keepalive, the client lets the server close an idle
-  socket. A socket that ends (clean close, drop, or `insufficient_audio_activity`)
-  at least 5 s after the client last sent audio, with no uncommitted partial text,
-  is treated as normal; the next audio opens a new socket (same options). Any
-  other end is still a `network` error. Speaker ids of later connections get a
-  suffix (`speaker_0@2`), so the daemon numbers them as new speakers.
-- Not checked live yet: the exact close code or message the server uses for the
-  15 s timeout, and whether it sends `insufficient_audio_activity` first. The
-  client accepts either.
+  (`TimeMap`) and maps every word's start and end through it. A final's end at
+  most 0.3 s into a later run than its start (a last word the gate cut) stays at
+  the end of the earlier run, so a line does not stretch across a gated gap.
+- Idle sockets, as seen live on 2026-12-16: after the client stopped sending,
+  the server sent no message (no `insufficient_audio_activity`, no warning) and
+  closed cleanly with code 1000 and an empty reason about 15.7 s after the last
+  client message.
+- Word times, checked live on 2026-12-16 on one socket: sentence A plus 2 s of
+  silence (4.02 s sent), 8 s with nothing sent, then sentence B. B's first word
+  started at 4.12 s: word times count audio sent, not wall-clock time.
+- The client hangs up a socket itself (clean close, not an error) once it has
+  been quiet for 12 s with no uncommitted partial text, so new speech never lands
+  on a socket the server is about to close; the next audio opens a new socket
+  with the same options. At stop it skips the final commit on such a socket.
+- If the server closes first, only the live shape counts as normal: the receive
+  loop ends with code 1000, at least 12 s after the client last sent audio, with
+  no uncommitted partial text. Any other end (1006 with no close frame, 1011 or
+  1001, a keepalive ping timeout, `insufficient_audio_activity`, or a 1000 sooner
+  or with speech open) may have swallowed speech, so it is an error and the
+  daemon replays that audio, as in 0.2.0.
+- Speaker ids of later connections get a suffix (`speaker_0@2`), so the daemon
+  numbers them as new speakers.
+- A word time past the audio sent on its socket is logged once per connection
+  (it would mean the time map is wrong); nothing else changes.
 
 ### Free trial in minutes (for Task 9's credit defaults)
 

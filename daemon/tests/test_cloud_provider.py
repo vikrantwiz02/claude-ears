@@ -674,8 +674,12 @@ class IdleServer:
     the last client message, after answering the audio it got (one final per
     connection, word at 0.1-0.4 s of that connection's audio)."""
 
-    def __init__(self, idle=0.3, partial_text="", farewell=None, refuse_after=None):
+    def __init__(self, idle=0.3, partial_text="", farewell=None, refuse_after=None,
+                 code=1000, abort=False):
         self.idle = idle
+        self.code = code  # close code of the idle close
+        self.abort = abort  # drop the TCP connection instead (the client sees 1006)
+        self.client_closed: list[int | None] = []  # close code when the client hung up
         self.partial_text = partial_text
         self.farewell = farewell  # message sent just before the idle close
         self.refuse_after = refuse_after  # connections accepted before refusing more
@@ -695,9 +699,13 @@ class IdleServer:
             except (TimeoutError, asyncio.TimeoutError):
                 if self.farewell is not None:
                     await ws.send(json.dumps(self.farewell))
-                await ws.close(code=1000)
+                if self.abort:
+                    ws.transport.abort()
+                else:
+                    await ws.close(code=self.code)
                 return
-            except websockets.ConnectionClosed:
+            except websockets.ConnectionClosed as e:
+                self.client_closed.append(e.rcvd.code if e.rcvd else None)
                 return
             m = json.loads(raw)
             self.audio[-1] += len(base64.b64decode(m["audio_base_64"]))
@@ -732,13 +740,13 @@ class IdleServer:
 
 @pytest.fixture
 def short_idle(monkeypatch):
+    """The server's idle close (code 1000) is seen: the client does not retire first."""
     monkeypatch.setattr(el, "IDLE_CLOSE_S", 0.2)
+    monkeypatch.setattr(el, "RETIRE_S", 60.0)
 
 
-@pytest.mark.parametrize("farewell", [None, {"message_type": "insufficient_audio_activity",
-                                              "error": "not enough audio"}])
-async def test_idle_close_is_normal_and_next_send_reconnects(short_idle, farewell):
-    async with IdleServer(idle=0.3, farewell=farewell) as srv:
+async def test_idle_close_is_normal_and_next_send_reconnects(short_idle):
+    async with IdleServer(idle=0.3) as srv:
         p = ElevenLabsLive(SECRET, url=srv.url)
         await p.start(["en"])
         collect = asyncio.create_task(_collect(p))
@@ -807,6 +815,142 @@ async def test_speaker_ids_are_per_connection(short_idle):
     assert "diarize=true" in srv.paths[1]
     a, b = [f.speaker for f in got]
     assert a == "speaker_0" and b != a and b.startswith("speaker_0")  # a new session's ids
+
+
+@pytest.mark.parametrize("kw", [
+    {"code": 1011},  # server error, or the keepalive ping timing out
+    {"code": 1001},
+    {"abort": True},  # no close frame: the network dropped (1006)
+    {"farewell": {"message_type": "insufficient_audio_activity", "error": "not enough audio"}},
+], ids=["1011", "1001", "1006", "insufficient_audio_activity"])
+async def test_only_a_clean_1000_close_while_quiet_is_idle(short_idle, kw):
+    """Live (2026-12-16) the idle close is a clean 1000 with no message first.
+    Anything else after a quiet spell may have swallowed speech: an error, so
+    the daemon replays it."""
+    async with IdleServer(idle=0.3, **kw) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        got = await asyncio.wait_for(_collect(p), 5)
+        await p.close()
+    want = "other" if "farewell" in kw else "network"  # error messages keep 0.2.0's kind
+    assert isinstance(got[-1], ProviderError) and got[-1].kind == want, got
+    assert srv.connections == 1
+
+
+@pytest.fixture
+def fast_retire(monkeypatch):
+    """The client retires a quiet socket at 0.3 s; the server would close at 1 s."""
+    monkeypatch.setattr(el, "RETIRE_S", 0.3)
+    monkeypatch.setattr(el, "IDLE_CLOSE_S", 0.3)
+    monkeypatch.setattr(el, "WATCH_EVERY", 0.02)
+
+
+async def test_quiet_socket_is_retired_before_the_server_closes_it(fast_retire):
+    """Speech that starts between our retire point and the server's close (the
+    15.0-15.7 s race live) never goes out on the old socket."""
+    async with IdleServer(idle=1.0) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        collect = asyncio.create_task(_collect(p))
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        await asyncio.sleep(0.6)  # past our 0.3 s, before the server's 1.0 s
+        assert srv.client_closed == [1000]  # we hung up cleanly
+        await p.send(b"\x01\x00" * 16000, 20.0)
+        await p.close()
+        got = await asyncio.wait_for(collect, 5)
+    assert not any(isinstance(g, ProviderError) for g in got), got
+    assert srv.connections == 2 and srv.audio == [32000 - 3200, 32000]
+    assert [(f.text, round(f.start, 3)) for f in got] == [("conn1", 0.1), ("conn2", 20.1)]
+
+
+async def test_send_after_quiet_reconnects_even_before_the_watchdog(fast_retire, monkeypatch):
+    monkeypatch.setattr(el, "WATCH_EVERY", 60.0)  # only send() notices
+    async with IdleServer(idle=1.0) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        collect = asyncio.create_task(_collect(p))
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        await asyncio.sleep(0.5)
+        await p.send(b"\x01\x00" * 16000, 20.0)
+        await p.close()
+        got = await asyncio.wait_for(collect, 5)
+    assert not any(isinstance(g, ProviderError) for g in got), got
+    assert srv.connections == 2 and srv.audio[1] == 32000
+
+
+async def test_quiet_socket_with_open_speech_is_not_retired(fast_retire):
+    """Uncommitted text at the quiet point: retiring would drop it, so the socket
+    stays and its end is an error (the daemon replays that speech)."""
+    async with IdleServer(idle=1.0, partial_text="half a sente") as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        got = await asyncio.wait_for(_collect(p), 5)
+        await p.close()
+    assert srv.client_closed == []
+    assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
+
+
+async def test_stop_on_a_quiet_socket_skips_the_commit(fast_retire, monkeypatch):
+    monkeypatch.setattr(el, "WATCH_EVERY", 60.0)
+    async with IdleServer(idle=1.0) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        collect = asyncio.create_task(_collect(p))
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        await asyncio.sleep(0.5)
+        await p.close()
+        got = await asyncio.wait_for(collect, 5)
+    assert [f.text for f in got] == ["conn1"]
+    assert srv.audio == [32000 - 3200]  # the held-back chunk was not sent as a commit
+
+
+async def test_stop_while_the_server_is_closing_is_not_an_error(short_idle):
+    """/listen stop just as the server's idle close lands."""
+    async with IdleServer(idle=0.3) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        collect = asyncio.create_task(_collect(p))
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        conn = p._conn
+        while conn.ws.close_code is None:  # the close frame has arrived
+            await asyncio.sleep(0.005)
+        await p.close()
+        got = await asyncio.wait_for(collect, 5)
+    assert [type(g).__name__ for g in got] == ["Final"]
+
+
+async def test_word_time_past_the_sent_audio_is_logged_once(caplog):
+    async def script(ws, received):
+        async for raw in ws:
+            if json.loads(raw).get("commit"):
+                await ws.send(json.dumps(_tsmsg(("late", 5.0, 5.4))))
+                await ws.send(json.dumps(_tsmsg(("later", 6.0, 6.4))))
+                await ws.close()
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 16000, 0.0)  # 1 s sent
+        with caplog.at_level("WARNING", logger="ears.elevenlabs"):
+            await p.close()
+            got = await asyncio.wait_for(_collect(p), 5)
+    assert [f.text for f in got] == ["late", "later"]  # no behaviour change
+    warns = [r for r in caplog.records if "past the audio sent" in r.getMessage()]
+    assert len(warns) == 1
+
+
+def test_word_end_just_past_a_run_boundary_stays_in_its_run():
+    """A last word cut by the gate can end a few ms into the next run: the line
+    must not stretch across the gated gap."""
+    m = el.TimeMap()
+    m.add(10.0, 32000)
+    m.add(300.0, 32000)
+    f = parse_message(_tsmsg(("cut", 0.7, 1.05)), m)
+    assert (f.start, f.end) == (pytest.approx(10.7), pytest.approx(11.0))
+    f = parse_message(_tsmsg(("one", 0.7, 0.9), ("two", 1.4, 1.8)), m)  # real speech in run 2
+    assert (f.start, f.end) == (pytest.approx(10.7), pytest.approx(300.8))
 
 
 async def test_busy_stream_close_is_still_a_failure(short_idle):

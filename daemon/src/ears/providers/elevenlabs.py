@@ -36,10 +36,21 @@ FLUSH_WAIT_S = 10.0  # cap on close() waiting for the last segment
 FLUSH_IDLE_S = 3.0  # stop waiting after this long with no message
 DIARIZE_WAIT_S = 3.0  # hold a final this long for its diarized_transcript
 # The service closes a socket after 15 s without client messages (not configurable;
-# its keepalives need audio to keep flowing). A socket that ends after we sent
-# nothing for this long, with no speech left uncommitted, ended for that reason:
-# not a failure. The next audio opens a new socket.
-IDLE_CLOSE_S = 5.0
+# its keepalives need audio to keep flowing). Seen live on 2026-12-16: a clean
+# close, code 1000, empty reason, no message first, about 15.7 s after the last
+# client message. Only that shape counts as an idle close: code 1000, at least
+# IDLE_CLOSE_S after our last audio, with no speech left uncommitted. Any other
+# end may have swallowed speech and is a network error (the daemon replays).
+IDLE_CLOSE_S = 12.0
+# We hang up a quiet socket ourselves first (cleanly, not an error) once it has
+# been quiet this long, so new speech never lands on a socket the service is
+# about to close; the next audio opens a new one.
+RETIRE_S = 12.0
+WATCH_EVERY = 0.25  # s between checks for a quiet socket
+# A word ending this little past a run boundary belongs to the earlier run (the
+# gate cut its last few ms), not to speech after the gated gap.
+BOUNDARY_SLACK_S = 0.3
+WORD_TIME_SLACK_S = 0.5  # word time past the audio sent on its socket: log it
 
 # ElevenLabs returns ISO 639-3 codes for batch; we store ISO 639-1 where one exists.
 _ISO3_TO_ISO1 = {
@@ -117,13 +128,19 @@ class TimeMap:
         self._samples += n
         self._next = t + n / SAMPLE_RATE
 
-    def to_session(self, x: float, end: bool = False) -> float:
+    def to_session(self, x: float, end: bool = False, after: float | None = None) -> float:
         """Session time of sent-audio time `x`. A time exactly on a run boundary is
-        the start of the later run, or with end=True the end of the earlier one."""
+        the start of the later run, or with end=True the end of the earlier one.
+        `after` (an end's span start, sent time): an end at most BOUNDARY_SLACK_S
+        into a later run than the start's is clamped to the end of the earlier run."""
         if not self._offsets:
             return x
         find = bisect.bisect_left if end else bisect.bisect_right
         i = max(find(self._offsets, x) - 1, 0)
+        if end and after is not None:
+            j = max(bisect.bisect_right(self._offsets, after) - 1, 0)
+            if i > j and x - self._offsets[i] <= BOUNDARY_SLACK_S:
+                return self._starts[i - 1] + (self._offsets[i] - self._offsets[i - 1])
         return self._starts[i] + (x - self._offsets[i])
 
 
@@ -131,7 +148,7 @@ def _mapper(t0):
     """`t0` is a TimeMap, or a float (session time of the connection's first audio)."""
     if isinstance(t0, TimeMap):
         return t0.to_session
-    return lambda x, end=False: t0 + x
+    return lambda x, end=False, after=None: t0 + x
 
 
 def parse_message(msg: dict, t0, fallback_lang: str = "und") -> Final | None:
@@ -157,7 +174,7 @@ def parse_message(msg: dict, t0, fallback_lang: str = "und") -> Final | None:
         and isinstance(w.get("end"), (int, float))
     ]
     start = conv(times[0][0]) if times else conv(0.0)
-    end = conv(times[-1][1], end=True) if times else start
+    end = conv(times[-1][1], end=True, after=times[0][0]) if times else start
     return Final(text=text, start=start, end=end, lang=_lang(msg.get("language_code"), fallback_lang))
 
 
@@ -337,7 +354,8 @@ class _Diarizer:
                 continue
             conv = _mapper(t0)
             out.append(replace(final, text=text, start=conv(times[0][0]),
-                               end=conv(times[-1][1], end=True), speaker=sp))
+                               end=conv(times[-1][1], end=True, after=times[0][0]),
+                               speaker=sp))
         return out or [replace(final, speaker=None)]
 
 
@@ -353,7 +371,9 @@ class _Conn:
         self.reader: asyncio.Task | None = None
         self.last_sent = now  # loop time of the last audio sent (or of connecting)
         self.open_text = False  # a partial with text came after the last commit
-        self.idle_closed = False  # the service hung up while we were quiet
+        self.idle_closed = False  # ended while quiet (by the service, or retired by us)
+        self.retired = False  # we hung up because it was quiet
+        self.late_warned = False  # logged a word time past the audio sent
 
 
 class ElevenLabsLive:
@@ -401,8 +421,7 @@ class ElevenLabsLive:
             query["diarize"] = "true"  # speaker ids (Scribe v3 Live only)
         self._params = urlencode(query)
         await self._connect()
-        if self.diarize:
-            self._timer = asyncio.create_task(self._release_late())
+        self._timer = asyncio.create_task(self._watch())
 
     async def _connect(self) -> None:
         try:
@@ -431,25 +450,46 @@ class ElevenLabsLive:
         self._last_rx = loop.time()
         conn.reader = asyncio.create_task(self._read(conn))
 
-    async def _release_late(self) -> None:
-        """Send finals whose diarized_transcript did not come in time, unlabelled."""
+    async def _watch(self) -> None:
+        """Every WATCH_EVERY: hang up a socket quiet for RETIRE_S, and send finals
+        whose diarized_transcript did not come in time, unlabelled."""
         loop = asyncio.get_running_loop()
         while True:
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(WATCH_EVERY)
             conn = self._conn
-            if conn is not None and conn.diar is not None:
+            if conn is None:
+                continue
+            if conn.diar is not None:
                 for f in conn.diar.due(loop.time()):
                     await self._emit(conn, f)
+            if self._quiet_for(conn) >= RETIRE_S and not conn.open_text and not self._closing:
+                await self._retire(conn)
+
+    def _quiet_for(self, conn: _Conn) -> float:
+        return asyncio.get_running_loop().time() - conn.last_sent
+
+    async def _retire(self, conn: _Conn) -> None:
+        """Hang up a quiet socket cleanly; its end is expected, finals() goes on."""
+        if conn.idle_closed or conn.ws.close_code is not None:
+            return
+        conn.retired = conn.idle_closed = True
+        self._pending = b""  # the end of a hangover: silence, never committed
+        log.info("elevenlabs: closing a connection quiet for %.0f s; reconnecting at the "
+                 "next speech", self._quiet_for(conn))
+        try:
+            await conn.ws.close()
+        except Exception:
+            pass
 
     def _expected_end(self) -> bool:
         """A socket end is fine once the last segment came back or we hung up."""
         return self._flushed or self._hangup
 
     def _idle_end(self, conn: _Conn) -> bool:
-        """The service hung up because we sent nothing for a while (not a failure)."""
-        loop = asyncio.get_running_loop()
+        """The service's idle timeout as seen live: a clean 1000 close after we sent
+        nothing for IDLE_CLOSE_S, with no speech left uncommitted."""
         return (conn is self._conn and not self._closing and not conn.open_text
-                and loop.time() - conn.last_sent >= IDLE_CLOSE_S)
+                and conn.ws.close_code == 1000 and self._quiet_for(conn) >= IDLE_CLOSE_S)
 
     def _fail(self, err: ProviderError) -> None:
         if self._error is None:
@@ -477,9 +517,8 @@ class ElevenLabsLive:
                 mtype = msg.get("message_type")
                 err = error_from_message(msg)
                 if err is not None:
-                    if mtype == "insufficient_audio_activity" and self._idle_end(conn):
-                        idle = True
-                        return
+                    if conn.retired:
+                        return  # we hung up; whatever it says now changes nothing
                     if self.diarize and mtype == "invalid_request" and not self._emitted:
                         err.diarize_refused = True  # the daemon retries without speaker labels
                     self._fail(err)
@@ -488,6 +527,7 @@ class ElevenLabsLive:
                     conn.open_text = bool(str(msg.get("text") or "").strip())
                 elif mtype in ("committed_transcript", "committed_transcript_with_timestamps"):
                     conn.open_text = False
+                self._check_times(conn, msg)
                 final = parse_message(msg, conn.tmap, self._fallback)
                 if conn.diar is None:
                     if final is not None:
@@ -512,28 +552,29 @@ class ElevenLabsLive:
                         self._flushed = True
             # The socket ended. Any end we did not ask for is a failure, even a
             # clean close (session expiry, a server restart), unless it is the
-            # service's idle timeout while we were quiet.
-            if not self._expected_end():
+            # service's idle timeout while we were quiet, or we retired it.
+            if conn.retired:
+                idle = True
+            elif not self._expected_end():
                 if self._idle_end(conn):
                     idle = True
                 else:
                     code = conn.ws.close_code
                     self._fail(ProviderError(f"elevenlabs ended the stream ({code})", kind="network"))
         except ConnectionClosed as e:
-            if not self._expected_end():
-                if self._idle_end(conn):
-                    idle = True
-                else:
-                    self._fail(
-                        ProviderError(
-                            f"elevenlabs connection lost ({e.rcvd.code if e.rcvd else 'none'})",
-                            kind="network",
-                        )
+            if conn.retired:
+                idle = True
+            elif not self._expected_end():  # no clean close: never an idle close
+                self._fail(
+                    ProviderError(
+                        f"elevenlabs connection lost ({e.rcvd.code if e.rcvd else 'none'})",
+                        kind="network",
                     )
+                )
         except Exception as e:
             self._fail(ProviderError(f"elevenlabs reader failed: {type(e).__name__}"))
         finally:
-            if idle:
+            if idle and not conn.retired:
                 conn.idle_closed = True
                 log.info("elevenlabs closed an idle connection; reconnecting at the next speech")
             try:
@@ -553,6 +594,20 @@ class ElevenLabsLive:
             if self._timer is not None:
                 self._timer.cancel()
             await self._out.put(None)
+
+    def _check_times(self, conn: _Conn, msg: dict) -> None:
+        """Word times count only audio sent on this socket (checked live
+        2026-12-16); one past that would mean the time map is wrong. Log it once
+        per connection."""
+        if conn.late_warned or msg.get("message_type") not in (
+                "committed_transcript_with_timestamps", "diarized_transcript"):
+            return
+        ends = [w.get("end") for w in msg.get("words") or [] if isinstance(w, dict)]
+        late = max((e for e in ends if _num(e)), default=0.0)
+        if late > conn.tmap.sent_s + WORD_TIME_SLACK_S:
+            conn.late_warned = True
+            log.warning("elevenlabs word time %.2f s is past the audio sent on this "
+                        "connection (%.2f s); line times may be off", late, conn.tmap.sent_s)
 
     async def _send_chunk(self, conn: _Conn, pcm: bytes, commit: bool) -> None:
         msg = {
@@ -579,6 +634,9 @@ class ElevenLabsLive:
         """The connection to send on, opening a new one after an idle close."""
         conn = self._conn
         assert conn is not None, "start() first"
+        if (not conn.idle_closed and conn.ws.close_code is None and not conn.open_text
+                and self._quiet_for(conn) >= RETIRE_S):
+            await self._retire(conn)  # never start speech on a socket about to close
         if not conn.idle_closed and conn.ws.close_code is not None and conn.reader is not None:
             # the socket just ended and the reader has not looked yet: let it decide
             await asyncio.wait({conn.reader}, timeout=2)
@@ -598,6 +656,8 @@ class ElevenLabsLive:
         if self._closing:
             raise ProviderError("closed", kind="other")
         conn = await self._live_conn()
+        if pcm:  # busy from now: the quiet-socket watchdog must not retire it mid-send
+            conn.last_sent = asyncio.get_running_loop().time()
         conn.tmap.add(t, len(pcm))
         data = self._pending + pcm
         # hold back the last chunk: close() commits on it
@@ -624,8 +684,15 @@ class ElevenLabsLive:
         through finals(); close() itself does not raise. After an idle close
         there is nothing left to commit.
         """
-        self._closing = True
         conn = self._conn
+        if conn is not None and not conn.idle_closed and conn.reader is not None:
+            if conn.ws.close_code is not None:
+                # already ending: let the reader judge it (a clean idle close is
+                # fine; anything else is an error) before we stop listening
+                await asyncio.wait({conn.reader}, timeout=2)
+            elif not conn.open_text and self._quiet_for(conn) >= RETIRE_S:
+                await self._retire(conn)  # nothing left to commit
+        self._closing = True
         if conn is not None and not conn.idle_closed:
             loop = asyncio.get_running_loop()
             try:

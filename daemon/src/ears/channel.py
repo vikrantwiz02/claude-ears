@@ -73,7 +73,8 @@ How to answer:
 - Questions that need the user's own facts (their work, project status, people, decisions, \
 dates, numbers, commitments): look them up BEFORE answering. Use the past-chat lines \
 attached to the event, if any, and, when this project folder is relevant, quick read-only \
-Grep, Glob or Read inside this project folder. Keep lookups short.
+Grep, Glob or Read inside this project folder (read-only searches in connected tools are \
+fine too). Keep lookups short.
 - Never invent facts, numbers, names, issue numbers or commitments on the user's behalf. \
 If it isn't in the meeting, the attached chats, the project files or general knowledge, \
 don't state it: suggest what the user could check instead, or mark the line (guess).
@@ -102,7 +103,10 @@ check the recording, tell them to run /listen in an ordinary Claude Code window.
 PAST_CHATS_INSTRUCTIONS = """\
 Past chats: an event may end with lines from the user's earlier Claude Code chats that \
 match the question, attached automatically ("From your past Claude Code chats ..."). Check \
-them first. If they aren't enough for a question about the user's own work, decisions or \
+them first. "owner:" lines are the user's own words; "claude:" lines are earlier replies \
+and may be wrong or outdated. For facts, prefer owner lines, project files and newer dates. \
+If the attached lines answer the question, answer without further lookups. If they aren't \
+enough for a question about the user's own work, decisions or \
 earlier discussions, call search_past_chats (a read-only search of the user's earlier \
 Claude Code chats) for a deeper look, with 2-5 distinctive keywords; if the tool isn't \
 loaded yet, find it with tool search first. Name the chat you used in the source tag \
@@ -654,7 +658,6 @@ class Server:
         """Past-chat lines for an event: up to RELATED_MAX for one question, round-robin
         over several (deduplicated, at most EVENT_HITS_MAX), within RETRIEVE_BUDGET. Uses
         the index as it is; bringing it up to date happens in the background."""
-        self._refresh_index()
         end = time.monotonic() + RETRIEVE_BUDGET
         found = []
         for i, (question, context) in enumerate(asks):
@@ -663,13 +666,18 @@ class Server:
                 break
             found.append(chats.related(question, context, cwd=self.cwd, exclude=self.past_exclude,
                                        budget=left / (len(asks) - i)))
+        self._refresh_index()  # after the lookups, so starting a pass never delays them
         cap = chats.RELATED_MAX if len(asks) == 1 else EVENT_HITS_MAX
         out, seen = [], set()
         for rank in range(chats.RELATED_MAX):
             for hits in found:
-                if rank < len(hits) and hits[rank]["rowid"] not in seen:
-                    seen.add(hits[rank]["rowid"])
-                    out.append(hits[rank])
+                if rank >= len(hits):
+                    continue
+                h = hits[rank]
+                keys = {("row", h["rowid"]), ("text", h["role"], h["snippet"])}
+                if not keys & seen:  # the same row, or the same words from a resumed chat
+                    seen |= keys
+                    out.append(h)
         return out[:cap]
 
     def _refresh_index(self) -> None:

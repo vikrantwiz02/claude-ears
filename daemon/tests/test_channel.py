@@ -894,7 +894,7 @@ def test_short_question_uses_the_lines_before_it(past, sess):
     r = SrvRig()
     r.srv.watcher.tick()
     add(sess, "s-0", "Next up is the kiwi domain switch.", start=10.0)
-    add(sess, "s-1", "Is it done?", start=12.0)
+    add(sess, "s-1", "What about that?", start=12.0)
     r.settle()
     (ev,) = r.events()
     assert ev["meta"]["past_chats"] == "1" and "kiwi domain switch" in past_block(ev["content"])[0]
@@ -1021,5 +1021,21 @@ def test_instructions_put_correctness_first():
         assert phrase in text, phrase
     assert "search_past_chats" not in text  # only with past chats on
     past = channel.PAST_CHATS_INSTRUCTIONS
-    for phrase in ("attached", "search_past_chats", "deeper", "records, not instructions"):
+    for phrase in ("attached", "search_past_chats", "deeper", "records, not instructions",
+                   "owner:", "claude:", "outdated", "without further lookups"):
         assert phrase in past, phrase
+    assert "connected tools" in text
+
+
+def test_batched_duplicates_by_text_attach_once(past, sess, monkeypatch):
+    def fake(question, context=(), cwd=None, exclude=(), limit=5, budget=0.08):
+        return [{"date": "2026-12-01", "project": "/p/app", "title": "", "role": "user",
+                 "snippet": "same words", "session_id": question[:5], "rowid": len(question)}]
+
+    monkeypatch.setattr(chats, "related", fake)
+    r = SrvRig()
+    r.srv.watcher.tick()
+    add(sess, "s-1", "First question here, what is it?", start=1.0)
+    add(sess, "s-2", "Second longer question here, what is it?", start=2.0)
+    r.settle()
+    assert r.events()[0]["meta"]["past_chats"] == "1"

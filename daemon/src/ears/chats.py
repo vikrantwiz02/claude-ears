@@ -8,6 +8,7 @@ Roman, Devanagari and Japanese text alike. Standard library only.
 
 import fcntl
 import json
+import math
 import os
 import re
 import sqlite3
@@ -244,16 +245,21 @@ def _index_file(con, path: Path, st, deadline: float | None, exclude=()) -> tupl
     return added, True
 
 
+_EARS_EVENT = re.compile(r"""<channel\s[^>]*\bsource=["'][^"']*\bears\b""")
+
+
 def _channel_event(obj: dict) -> bool:
-    """A user record that is a channel event pushed into the chat (not the owner typing)."""
+    """A user record that is an ears channel event pushed into the chat (a meeting
+    question, not the owner typing). Other channels (a phone chat, say) are the owner's
+    own conversations and stay indexed."""
     if obj.get("type") != "user":
         return False
     origin = obj.get("origin")
     if isinstance(origin, dict) and origin.get("kind") == "channel":
-        return True
+        return re.search(r"\bears\b", str(origin.get("server", ""))) is not None
     msg = obj.get("message")
     content = msg.get("content") if isinstance(msg, dict) else None
-    return any(t.lstrip().startswith("<channel") for t in _blocks(content))
+    return any(_EARS_EVENT.match(t.lstrip()) for t in _blocks(content))
 
 
 def _index_line(con, raw: bytes, key: str, project_dir: str, exclude=(), turn=None) -> int:
@@ -461,6 +467,7 @@ RELATED_BUDGET = 0.08  # s one lookup may take; it gives up (attaches nothing) a
 PROJECT_BOOST = 3.0  # bm25 weight of rows whose project is the meeting folder or under it
 MAX_TERMS = 6
 SHORT_QUESTION = 3  # fewer distinctive terms than this: earlier lines help
+RARE_MAX = 200  # a rare-looking term in more rows than this is not rare in this index
 
 EN_STOPWORDS = frozenset("""
 a about above after again against all also am an and any are aren't as at be because been
@@ -503,7 +510,7 @@ _TOKEN = re.compile(
     "|(?P<kanji>[\u3400-\u4dbf\u4e00-\u9fff]+)"
     "|(?P<hira>[\u3040-\u309f]+)"
     f"|(?P<word>(?:(?![{_KANA_KANJI}])[^\\W_])+(?:['’.\\-](?:(?![{_KANA_KANJI}])[^\\W_])+)*)")
-_YEAR = re.compile(r"(?:19|20)\d\d")
+_YEAR = re.compile(r"(?:199\d|20[0-2]\d|203[0-5])")
 _SENTENCE_GAP = re.compile(r"[.!?。！？।]")
 
 
@@ -535,7 +542,8 @@ def _tokens(text: str) -> tuple[list[tuple[str, bool]], bool]:
         if digit and low.isdigit():
             if len(low) < 3:
                 continue  # "30", "2": too common to tell anything
-            out.append((low, not _YEAR.fullmatch(low)))
+            issue = m.start() > 0 and text[m.start() - 1] == "#"
+            out.append((low, issue or not _YEAR.fullmatch(low)))
             continue
         if len(low) < 3 and not digit:
             continue
@@ -549,7 +557,12 @@ def query_terms(question: str, context=()) -> list[tuple[str, bool]]:
     """Search terms for a meeting question: its distinctive words (stopwords in English,
     Roman and Devanagari Hindi and Japanese particles dropped), plus those of the last
     lines before it when the question is short or leans on a pronoun ("is it done?").
-    Rare terms first, at most MAX_TERMS."""
+    Rare-looking terms first, at most MAX_TERMS, as (term, rare by spelling)."""
+    return [(t, r) for t, r, _ in _query(question, context)]
+
+
+def _query(question: str, context=()) -> list[tuple[str, bool, bool]]:
+    """query_terms() with a third field: whether the term comes from the question."""
     mine, pronoun = _tokens(question or "")
     extra: list[tuple[str, bool]] = []
     if len({t for t, _ in mine}) < SHORT_QUESTION or pronoun:
@@ -566,7 +579,7 @@ def query_terms(question: str, context=()) -> list[tuple[str, bool]]:
     ordered = ([w for w in words if seen[w] and w in q] + [w for w in words if seen[w] and w not in q]
                + [w for w in words if not seen[w] and w in q]
                + [w for w in words if not seen[w] and w not in q])
-    return [(w, seen[w]) for w in ordered[:MAX_TERMS]]
+    return [(w, seen[w], w in q or any(x.startswith(w) for x in q)) for w in ordered[:MAX_TERMS]]
 
 
 def _fts_phrases(term: str) -> list[str]:
@@ -583,17 +596,35 @@ def _matched(term: str, low: str) -> bool:
     as a whole word ("use" is not in "because"); other scripts anywhere."""
     if not term.isascii():
         return term in low
-    end = "(?![a-z0-9])" if len(term) <= 3 else ""
+    end = "(?![a-z0-9])" if len(term) <= 3 or term.isdigit() else ""
     return re.search(rf"(?<![a-z0-9]){re.escape(term)}{end}", low) is not None
+
+
+_DF: dict[tuple[str, str, int], int] = {}  # (index, term, cap) -> rows, capped; per process
+
+
+def _rare_in_index(con, path: Path, term: str) -> bool:
+    phrases = _fts_phrases(term)
+    if not phrases:
+        return False
+    key = (str(path), term, RARE_MAX)
+    if key not in _DF:
+        _DF[key] = con.execute("SELECT count(*) FROM (SELECT 1 FROM msgs WHERE msgs MATCH ? LIMIT ?)",
+                               (" OR ".join(phrases), RARE_MAX + 1)).fetchone()[0]
+    return _DF[key] <= RARE_MAX
 
 
 def related(question: str, context=(), cwd: str | None = None, exclude=(),
             limit: int = RELATED_MAX, budget: float = RELATED_BUDGET) -> list[dict]:
     """Past-chat messages that clearly match a meeting question, best first: bm25, with
-    rows whose project is `cwd` or under it weighted up, newer first on ties. A row needs
-    two distinct terms, or one rare term, else nothing is returned rather than noise.
+    rows whose project is `cwd` or under it weighted up, newer first on ties. A row must
+    match a word of the question itself (when it has any; the lines before it only add),
+    and half the terms (at least 2) or one term that is rare both by spelling and in the
+    index (RARE_MAX rows). Nothing is returned rather than noise; repeated texts once.
     Gives up (returns []) after `budget` seconds or if the index is busy; never raises."""
-    terms = query_terms(question, context)
+    query = _query(question, context)
+    terms = [(t, r) for t, r, _ in query]
+    own = {t for t, _, mine in query if mine}
     path = index_path()
     if not terms or not path.exists():
         return []
@@ -630,16 +661,25 @@ def related(question: str, context=(), cwd: str | None = None, exclude=(),
                "LEFT JOIN titles t ON t.session_id = m.session_id WHERE " + " AND ".join(where)
                + f" ORDER BY {order} LIMIT ?")
         rows = con.execute(sql, [*wargs, *uargs, RELATED_POOL]).fetchall()
+        # rare by spelling and rare in this index ("Slack" or "API" may be everywhere)
+        terms = [(t, r and _rare_in_index(con, path, t)) for t, r in terms]
     except sqlite3.Error:  # interrupted at the budget, busy, or a damaged index
         return []
     finally:
         con.close()
-    out = []
+    need = max(2, math.ceil(len(terms) / 2))
+    out, texts = [], set()
     for rowid, text, role, sid, proj, ts, title in rows:
         low = text.lower()
         hit = [(t, r) for t, r in terms if _matched(t, low)]
-        if len(hit) < 2 and not any(r for _, r in hit):
+        if own and not any(t in own for t, _ in hit):
+            continue  # matched only the lines before the question
+        if len(hit) < need and not any(r for _, r in hit):
             continue
+        key = (role, " ".join(low.split()))
+        if key in texts:
+            continue  # the same message again (a resumed or forked chat)
+        texts.add(key)
         out.append({"date": ts[:10], "project": proj, "title": title or "", "role": role,
                     "snippet": _snippet(text, [t for t, _ in hit]), "session_id": sid,
                     "rowid": rowid})

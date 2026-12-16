@@ -666,7 +666,7 @@ def test_related_boosts_rows_under_the_meeting_folder(projects):
 
 
 def test_related_newer_first_on_ties(projects):
-    related_index(projects, [(f"kiwi deploy step", "/x/a", f"2026-12-0{i}T00:00:00Z")
+    related_index(projects, [(f"kiwi deploy step {i}", "/x/a", f"2026-12-0{i}T00:00:00Z")
                              for i in range(1, 8)])
     hits = chats.related("When is the kiwi deploy?")
     assert [h["date"] for h in hits] == ["2026-12-07", "2026-12-06", "2026-12-05",
@@ -724,11 +724,11 @@ def test_related_hits_have_rowids_and_format_like_search(projects):
 # --- 0.2.2: replies to channel events (a meeting window's own answers) are not indexed -------
 
 
-def channel_event(session="s1", ts="2026-12-10T10:00:00.000Z"):
+def channel_event(session="s1", ts="2026-12-10T10:00:00.000Z", server="plugin:ears:ears"):
     return {"type": "user", "sessionId": session, "timestamp": ts, "isMeta": True,
-            "origin": {"kind": "channel"}, "cwd": CWD,
+            "origin": {"kind": "channel", "server": server}, "cwd": CWD,
             "message": {"role": "user",
-                        "content": '<channel source="ears" kind="question">Asked: x</channel>'}}
+                        "content": f'<channel source="{server}" kind="question">Asked: x</channel>'}}
 
 
 def say(text):
@@ -778,3 +778,61 @@ def test_related_counts_latin_terms_only_at_word_starts(projects):
 
 def test_wake_word_is_not_a_term():
     assert "claude" not in terms("Claude, what did we decide about the pricing tiers?")
+
+
+
+# --- 0.2.2 fix round: stricter relevance gate (review I1, M1, M6, M7) -----------------------
+
+
+def test_lines_must_match_a_word_of_the_question_itself(projects):
+    related_index(projects, FILLER + [
+        ("the nimbus cluster dashboard moved", "/x/a", "2026-12-01T00:00:00Z"),
+        ("nimbus cluster billing export done", "/x/a", "2026-12-02T00:00:00Z"),
+    ])
+    ctx = ["We moved the Nimbus cluster dashboard yesterday."]
+    snips = [h["snippet"] for h in chats.related("When will that billing export ship?", ctx)]
+    assert snips == ["nimbus cluster billing export done"]  # context alone carries nothing
+    # a question with no words of its own may lean on the context entirely
+    assert len(chats.related("What about that?", ctx)) == 2
+
+
+def test_more_terms_need_more_matches(projects):
+    related_index(projects, FILLER + [
+        ("stripe webhook only", "/x/a", "2026-12-01T00:00:00Z"),
+        ("stripe webhook retries for invoices", "/x/a", "2026-12-02T00:00:00Z"),
+    ])
+    q = "Are stripe webhook retries for invoices and refunds stable?"
+    assert len(chats.query_terms(q)) == 6
+    assert [h["snippet"] for h in chats.related(q)] == ["stripe webhook retries for invoices"]
+
+
+def test_spelling_rare_but_common_in_the_index_is_not_rare(projects, monkeypatch):
+    related_index(projects, [(f"Slack note {i}", "/x/a", "2026-12-01T00:00:00Z") for i in range(4)]
+                  + [("Mina reviews it", "/x/a", "2026-12-01T00:00:00Z")])
+    monkeypatch.setattr(chats, "RARE_MAX", 3)
+    assert chats.related("Can someone ask on Slack today?") == []  # in 4 rows: not rare
+    assert len(chats.related("Did someone ask Mina today?")) == 1
+
+
+def test_duplicate_texts_attach_once(projects):
+    for i in range(3):  # a resumed chat repeats the same message
+        write(projects / "-p" / f"r{i}.jsonl",
+              [rec("user", "issue 1373 is the onboarding bug", session=f"r{i}")])
+    chats.update_index(projects, days=90, now=NOW)
+    assert len(chats.related("Who reviews #1373?")) == 1
+
+
+def test_number_terms_end_at_a_word_boundary_and_hash_numbers_are_not_years(projects):
+    related_index(projects, [("ticket 13735 is unrelated", "/x/a", "2026-12-01T00:00:00Z"),
+                             ("issue 2034 is the export bug", "/x/a", "2026-12-02T00:00:00Z")])
+    assert chats.related("Who reviews #1373?") == []
+    assert ("2034", True) in chats.query_terms("Who owns #2034?")
+    assert ("2030", False) in chats.query_terms("Is it planned for 2030 maybe?")
+    assert len(chats.related("Who owns #2034?")) == 1
+
+
+def test_replies_to_other_channels_are_still_indexed(projects):
+    f = projects / "-Users-someone-Documents-shop-app" / "t.jsonl"
+    write(f, [channel_event(server="plugin:telegram:telegram"), say("phone reply about plover")])
+    chats.update_index(projects, days=90, now=NOW)
+    assert texts("plover")

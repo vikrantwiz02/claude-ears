@@ -1,6 +1,8 @@
 """Silero VAD segmenter: cuts a continuous 16 kHz stream on pauses."""
 
 import hashlib
+import os
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -32,9 +34,13 @@ def ensure_model() -> Path:
     digest = hashlib.sha256(data).hexdigest()
     if digest != MODEL_SHA256:
         raise RuntimeError(f"silero_vad.onnx hash mismatch: {digest}")
-    tmp = path.with_suffix(".part")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    # both sources may download at once: each writes its own temporary file
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.part")
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
 
 

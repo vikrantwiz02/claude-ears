@@ -75,11 +75,11 @@ def _script_lang(text: str) -> str | None:
 # Words that only make sense in Hindi: one of them is enough to keep a line the
 # engine tagged hi as Hindi ("main kal aaunga"). Kept apart from the function words
 # above, which decide whether an untagged Latin line is Hindi.
-HINDI_EVIDENCE_WORDS = HINDI_FUNCTION_WORDS | frozenset(
+HINDI_EVIDENCE_WORDS = (HINDI_FUNCTION_WORDS | frozenset(
     "hoon hun ji kuch sab bahut bohot kaise kyun kyon kab kahan kaun kitna kitne yaar arre "
     "chalo dekho aaunga jaunga karunga hoga hogi gaya gayi diya liya kiya sakta sakte sakti "
     "nahi".split()
-)
+)) - {"hum"}  # "hum" (we) is also an English word: "the hum of the fan"
 
 
 def _hindi_evidence(text: str) -> bool:
@@ -141,11 +141,15 @@ def normalize_punct(text: str) -> str:
     returned unchanged."""
     if not text or _CJK.search(text) or not any(c in _FULL_WIDTH for c in text):
         return text
-    out = "".join(_FULL_WIDTH.get(c, c) for c in text)
+    # between digits no space is added: "3：30" -> "3:30", "1，000" -> "1,000"
+    out = re.sub(r"(?<=\d)[：，](?=\d)", lambda m: ":" if m.group() == "：" else ",", text)
+    out = "".join(_FULL_WIDTH.get(c, c) for c in out)
     out = re.sub(r"\s+([,.?!:;)])", r"\1", out)  # no space before closing marks
     out = re.sub(r"\(\s+", "(", out)
+    out = re.sub(r"(?<!\.)\.\.(?!\.)", ".", out)  # "。。" -> "." (an ellipsis stays)
     out = " ".join(out.split())
-    out = re.sub(r"^[\s,.?!:;]+", "", out)  # orphan marks at the start
+    if re.match(r"\s*[，、？。！：；\u3000]", text):
+        out = re.sub(r"^[\s,.?!:;]+", "", out)  # orphan full-width marks at the start
     return out.strip()
 
 

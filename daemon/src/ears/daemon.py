@@ -319,10 +319,16 @@ class _Daemon:
             try:
                 s.close_gap()
                 end = self.samples.get(idx, 0) / RATE
-                if end > s.covered + TAIL_EPS:
-                    log.warning("%s: %.1f-%.1f s not transcribed before the stop cap",
-                                SOURCE_NAMES[idx], s.covered, end)
-                    s._pending_line(s.covered, end)
+                if s.gate is not None:  # gated-off audio is not missing; unjudged audio is
+                    spans = s.gate.passed(s.covered, s.fed_t)
+                    spans.append((max(s.covered, s.fed_t), end))
+                else:
+                    spans = [(s.covered, end)]
+                for a, b in spans:
+                    if b > a + TAIL_EPS:
+                        log.warning("%s: %.1f-%.1f s not transcribed before the stop cap",
+                                    SOURCE_NAMES[idx], a, b)
+                        s._pending_line(a, b)
             except Exception:
                 log.exception("could not mark the untranscribed end of %s", SOURCE_NAMES[idx])
 
@@ -947,7 +953,12 @@ class _Source:
         parts = None
         try:
             if self.gate is not None:
-                parts = self.gate.feed(piece, t)
+                try:
+                    parts = self.gate.feed(piece, t)
+                except Exception as e:
+                    self.gate = None
+                    log.warning("speech detector failed on %s (%r); sending all audio to "
+                                "cloud engines from here on", SOURCE_NAMES[self.idx], e)
             retry = False
             for _ in range(START_ATTEMPTS + 1):
                 inst = self.held

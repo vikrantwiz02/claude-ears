@@ -216,3 +216,56 @@ def test_gate_does_not_stay_open_on_non_speech(silero_model, kind):
         gate.feed(pcm[i : i + 16000], i / 2 / SR)
     sent = sum(b - a for a, b in gate.intervals)
     assert sent < 0.25 * 30, (kind, sent)
+
+
+def test_model_download_from_two_sources_at_once(ears_home, monkeypatch, tmp_path):
+    """Both sources may load the gate at first audio: two downloads must not share
+    a temporary file."""
+    import hashlib
+    import io
+    import threading
+    import time as _time
+
+    d = tmp_path / "models"
+    monkeypatch.setenv("EARS_MODELS_DIR", str(d))
+    data = b"model-bytes" * 1000
+    monkeypatch.setattr(vad, "MODEL_SHA256", hashlib.sha256(data).hexdigest())
+
+    class Slow(io.BytesIO):
+        def read(self, *a):
+            _time.sleep(0.2)
+            return super().read(*a)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    seen = []
+    real_write = Path.write_bytes
+
+    def spy(self, b):
+        seen.append(self.name)
+        _time.sleep(0.1)
+        return real_write(self, b)
+
+    monkeypatch.setattr(vad.urllib.request, "urlopen", lambda url, timeout: Slow(data))
+    monkeypatch.setattr(Path, "write_bytes", spy)
+    out, errs = [], []
+
+    def run():
+        try:
+            out.append(vad.ensure_model())
+        except Exception as e:  # pragma: no cover - the failure being tested
+            errs.append(e)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errs == [] and len(out) == 2
+    assert (d / "silero_vad.onnx").read_bytes() == data
+    assert len(set(seen)) == 2  # each download had its own temporary file
+    assert [p.name for p in d.iterdir()] == ["silero_vad.onnx"]

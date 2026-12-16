@@ -269,6 +269,25 @@ def test_cjk_and_ascii_lines_untouched(text):
     assert questions.normalize_punct(text) == text
 
 
+@pytest.mark.parametrize("raw,want", [
+    ("Is it 3：30？", "Is it 3:30?"),
+    ("About 1，000 users，right？", "About 1,000 users, right?"),
+    ("ok。。", "ok."),
+    ("...so，anyway", "...so, anyway"),
+])
+def test_normaliser_keeps_numbers_and_ascii_marks(raw, want):
+    assert questions.normalize_punct(raw) == want
+
+
+@pytest.mark.parametrize("text", ["I feel the hum of the fan", "Hum along to the tune."])
+def test_english_hum_is_not_hindi_evidence(text):
+    assert questions.fix_lang(text, "hi", ALLOWED) == "en"
+
+
+def test_hum_with_other_hindi_words_stays_hi():
+    assert questions.fix_lang("hum kal milenge", "hi", ALLOWED) == "hi"
+
+
 def test_question_detection_sees_normalised_text():
     raw = "Yeah，but they will be merged，right？"
     assert questions.classify(line(questions.normalize_punct(raw)), WAKE) == "question"

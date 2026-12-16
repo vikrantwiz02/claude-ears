@@ -1190,6 +1190,14 @@ def _covers(spans, intervals, tol=1e-6):
     return all(any(a <= x + tol and b >= y - tol for a, b in spans) for x, y in intervals)
 
 
+def _start_pad(session, src_seconds: float) -> float:
+    """Zero-padding at the start of the session audio (the first frame is aligned
+    to the wall clock, so a slow start shifts every session time)."""
+    pad = sf.info(str(session / "audio-mic.flac")).duration - src_seconds
+    assert 0.0 <= pad < 1.0
+    return pad
+
+
 def _cloud(*script, **kw):
     return lambda: FakeProvider("elevenlabs", script, **kw)
 
@@ -1207,8 +1215,9 @@ async def test_cloud_gets_only_speech_with_session_times(session, tmp_path, gate
     assert [(l.text, l.provider) for l in lines] == [
         ("one", "elevenlabs"), ("two", "elevenlabs"), ("three", "elevenlabs")]
     # session times, not times in the audio the cloud got
-    ja_at = 6.0 + en_s + 9.0
-    assert lines[0].start == pytest.approx(6.0, abs=0.05)
+    pad = _start_pad(session, sf.info(str(mic)).duration)
+    ja_at = 6.0 + en_s + 9.0 + pad
+    assert lines[0].start == pytest.approx(6.0 + pad, abs=0.05)
     assert lines[1].start == pytest.approx(ja_at, abs=0.05)
     assert lines[2].start > ja_at + 3.0
     assert not [r for r in _rows(session) if r["status"] == "pending"]
@@ -1303,7 +1312,8 @@ async def test_cloud_back_after_local_gets_only_gated_audio(session, tmp_path, g
     third = next(l for l in events.latest(session) if l.text == "third")
     en_s = sf.info(str(FIXTURES / "en.wav")).duration
     ja_s = sf.info(str(FIXTURES / "ja.wav")).duration
-    assert third.start == pytest.approx(en_s + 5.0 + ja_s + 6.0, abs=0.05)
+    pad = _start_pad(session, sf.info(str(mic)).duration)
+    assert third.start == pytest.approx(en_s + 5.0 + ja_s + 6.0 + pad, abs=0.05)
 
 
 async def test_gated_silence_is_not_a_gap(session, tmp_path, gates):
@@ -1335,7 +1345,7 @@ async def test_no_engine_gap_starts_at_unsent_speech(session, tmp_path, gates):
     en_s = sf.info(str(FIXTURES / "en.wav")).duration
     gate, = gates
     assert pend and _within([(l.start, l.end) for l in pend], gate.intervals)
-    onset = en_s + 20.0  # the pre-roll is decided per 32 ms window
+    onset = en_s + 20.0 + _start_pad(session, sf.info(str(mic)).duration)  # 32 ms windows
     assert any(onset - vad.PREROLL_S - 0.01 <= l.start <= onset - vad.PREROLL_S + 0.1
                for l in pend)
     assert sum(l.end - l.start for l in pend) < 10.0  # the 20 s silence is not pending
@@ -1444,10 +1454,58 @@ async def test_real_client_with_gate_keeps_session_times_across_idle_reconnects(
     assert rc == 0
     lines = events.latest(session)
     assert [l.provider for l in lines] == ["elevenlabs"] * 3
-    for line, onset in zip(lines, onsets):
+    # the first frame is aligned to the wall clock: a slow start pads the session
+    pad = sf.info(str(session / "audio-mic.flac")).duration - (2 * en_s + ja_s + 21.0)
+    assert 0.0 <= pad < 1.0
+    for line, onset in zip(lines, [o + pad for o in onsets]):
         assert line.start == pytest.approx(onset, abs=0.05), (line.start, onset)
     assert len(connections) >= 3  # reconnected after each idle close
     assert "failed" not in (session / "daemon.log").read_text()
     gate, = gates
     total = sf.info(str(session / "audio-mic.flac")).duration
     assert sum(connections) / 2 / RATE < 0.7 * total
+
+
+async def test_drain_cap_marks_only_gated_speech_pending(session, tmp_path, monkeypatch, gates):
+    monkeypatch.setattr(daemon, "DRAIN_CAP", 0.5)
+
+    class Stuck(FakeProvider):
+        async def close(self):
+            await asyncio.sleep(60)  # the flush never finishes
+
+    mic = _wav(tmp_path / "mic.wav", ["en", 20.0, "ja", 15.0])
+    rc = await _run(session, _capture(mic), Maker(elevenlabs=lambda: Stuck("elevenlabs"),
+                                                  whisper_local=_local()),
+                    has_key=lambda n: n == "elevenlabs",
+                    ledger=Ledger(path=session.parent / "usage.json", minutes={}))
+    assert rc == 0
+    pend = [l for l in events.latest(session) if l.status == "pending"]
+    gate, = gates
+    assert len(pend) == 2 and _within([(l.start, l.end) for l in pend], gate.intervals)
+    assert sum(l.end - l.start for l in pend) < 15.0  # not the 35 s of gated silence
+
+
+async def test_gate_failing_mid_recording_switches_to_sending_everything(
+        session, tmp_path, monkeypatch):
+    class Breaks(vad.SpeechGate):
+        def feed(self, pcm, t):
+            if t >= 5.0:
+                raise RuntimeError("onnx runtime error")
+            return super().feed(pcm, t)
+
+    monkeypatch.setattr(daemon, "_new_gate", lambda: Breaks(prob=_energy_prob))
+    mic = _wav(tmp_path / "mic.wav", ["en", 4.0, "ja", 4.0])
+    make = Maker(elevenlabs=_cloud(("one", "en"), ("two", "ja")), whisper_local=_local())
+    rc = await _run(session, _capture(mic), make, has_key=lambda n: n == "elevenlabs",
+                    ledger=Ledger(path=session.parent / "usage.json", minutes={}))
+    assert rc == 0
+    assert [(l.text, l.status) for l in events.latest(session)] == [
+        ("one", "live"), ("two", "live")]
+    cloud, = make.of("elevenlabs")
+    last = _spans(cloud.sends)[-1]
+    assert last[0] <= 5.0 + 1e-6  # everything from the failure on went out
+    assert last[1] == pytest.approx(sf.info(str(session / "audio-mic.flac")).duration, abs=1e-3)
+    log = (session / "daemon.log").read_text()
+    assert log.count("speech detector failed") == 1
+    status = json.loads((session / "status.json").read_text())["sources"]["mic"]
+    assert status["speech_only"] is False

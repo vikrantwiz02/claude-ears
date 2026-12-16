@@ -106,6 +106,10 @@ actor ServerLauncher {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = path
         env["EARS_PLUGIN_ROOT"] = root.path
+        // A recording started from here runs under ears.app, so macOS asks ears.app for
+        // Microphone and system-audio access: name it in permission messages.
+        env["EARS_RESPONSIBLE_APP"] = "ears"
+        env["TERM_PROGRAM"] = "ears.app"
         p.environment = env
         p.currentDirectoryURL = home
         p.standardInput = FileHandle.nullDevice

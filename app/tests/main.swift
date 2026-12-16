@@ -684,17 +684,27 @@ if let home = ProcessInfo.processInfo.environment["EARS_TEST_HOME"] {
         let connects = Box(0)
         let disconnects = Box(0)
         let clientBox = Box<APIClient?>(nil)
+        let firstSnap = Box<StateSnapshot?>(nil)
         let conn = LiveConnection(idleTimeout: 10, backoffCap: 0.5) { try Discovery.readEndpoint(home: homeURL) }
         let listener = Task.detached {
             for await sig in conn.signals() {
                 switch sig {
-                case .connected(let c, _): connects.mutate { $0 += 1 }; clientBox.mutate { $0 = c }
+                case .connected(let c, let snap):
+                    connects.mutate { $0 += 1 }; clientBox.mutate { $0 = c }
+                    firstSnap.mutate { if $0 == nil { $0 = snap } }
                 case .event(let e): seen.mutate { $0.append(e) }
                 case .disconnected: disconnects.mutate { $0 += 1 }
                 }
             }
         }
         check(waitFor(10) { connects.value == 1 }, "live connection connects")
+        /// Like the app: start from the connect snapshot, then apply the events seen since.
+        @Sendable func folded() -> MeetingState {
+            var m = MeetingState()
+            if let snap = firstSnap.value { m.apply(snapshot: snap) }
+            for e in seen.value { m.apply(e) }
+            return m
+        }
         check(waitFor(15) { seen.value.contains { if case .line(let l) = $0 { return l.isFinal } else { return false } } },
               "final line events arrive")
         check(waitFor(15) { seen.value.contains { if case .answer(let a) = $0 { return a.isDone && a.kind == "question" } else { return false } } },
@@ -748,12 +758,16 @@ if let home = ProcessInfo.processInfo.environment["EARS_TEST_HOME"] {
         do {
             let states = seen.value.compactMap { e -> String? in if case .answer(let a) = e, a.eid == retryEid.value { return a.state } else { return nil } }
             check(states == ["thinking", "failed", "thinking", "done"], "ask states arrive as thinking, failed, thinking, done; got \(states)")
-            var k = MeetingState()
-            for e in seen.value { k.apply(e) }
+            let k = folded()
             check(k.answer(retryEid.value)?.isDone == true && k.answer(retryEid.value)?.failureReason == nil, "the reducer follows it to done")
         }
 
-        // drop the stream: the connection must come back by itself
+        // drop the stream: the connection must come back by itself. The meeting clock is
+        // paused across the drop, so no scripted event can fire while no client listens
+        // (the mock only sends to connected clients, and this listener skips the snapshot).
+        runAsync { try await client.pause() }
+        check(waitFor(5) { seen.value.contains { if case .status(let st) = $0 { return st.paused } else { return false } } },
+              "pause is reported before the drop")
         runAsync {
             var r = try client.request("POST", "/_dev/drop", body: .object([:]))
             r.timeoutInterval = 5
@@ -761,13 +775,12 @@ if let home = ProcessInfo.processInfo.environment["EARS_TEST_HOME"] {
         }
         check(waitFor(10) { disconnects.value >= 1 && connects.value >= 2 }, "reconnects after the server drops the stream")
         let before = seen.value.count
-        runAsync { try await client.pause(); try await client.resume() }
+        runAsync { try await client.resume() }
         check(waitFor(10) { seen.value.count > before }, "events flow again after reconnect")
         check(waitFor(5) { seen.value.contains { if case .line(let l) = $0 { return l.isMarker && l.text.contains("paused") } else { return false } } },
               "resume adds a pause marker line from speaker ears")
         do {
             // the #1373 question gets a second answer from "another window": only one is shown
-            var m = MeetingState()
             check(waitFor(20) {
                 let answers = seen.value.compactMap { e -> Answer? in if case .answer(let a) = e { return a } else { return nil } }
                 return Dictionary(grouping: answers.filter { $0.isDone && $0.isMeetingAnswer }, by: { $0.lineId ?? "" }).values
@@ -777,13 +790,18 @@ if let home = ProcessInfo.processInfo.environment["EARS_TEST_HOME"] {
                 let dones = seen.value.compactMap { e -> Answer? in if case .answer(let a) = e, a.isDone { return a } else { return nil } }
                 return Dictionary(grouping: dones, by: \.eid).values.contains { Set($0.map(\.say)).count > 1 }
             }, "an answer is re-sent as done with new content")
-            for e in seen.value { m.apply(e) }
+            let m = folded()
             let lineIds = m.history.compactMap(\.lineId)
             check(Set(lineIds).count == lineIds.count, "history shows one answer per question line")
             let resent = seen.value.compactMap { e -> Answer? in if case .answer(let a) = e, a.isDone { return a } else { return nil } }
             if let last = Dictionary(grouping: resent, by: \.eid).values.first(where: { Set($0.map(\.say)).count > 1 })?.last {
                 check(m.answer(last.eid)?.say == last.say, "the re-sent content replaces the earlier one")
-                if let l = last.lineId { check(m.primaryAnswer(line: l) == last.eid, "the re-sent answer stays the one shown") }
+                if let l = last.lineId {
+                    let trail = seen.value.compactMap { e -> String? in
+                        if case .answer(let a) = e, a.lineId == l { return "\(a.eid):\(a.state):\(a.say.prefix(12))" } else { return nil }
+                    }
+                    check(m.primaryAnswer(line: l) == last.eid, "the re-sent answer stays the one shown; events \(trail)")
+                }
             }
         }
 

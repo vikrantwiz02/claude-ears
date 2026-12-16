@@ -173,9 +173,9 @@ def cmd_start(args, deps: Deps) -> int:
                           start_new_session=True, cwd=str(session))
     finally:
         log.close()
-    state.write(state.State(pid=proc.pid, session=str(session), started_at=now,
-                            mode=args.mode, local_only=local, owner=owner,
-                            live=cfg.live_answers != "off", features=[]))
+    state.write_new(state.State(pid=proc.pid, session=str(session), started_at=now,
+                                mode=args.mode, local_only=local, owner=owner,
+                                live=cfg.live_answers != "off", features=[]))
 
     error = _watch_start(proc, session, deps, SOURCES[args.mode].split(","))
     if error:

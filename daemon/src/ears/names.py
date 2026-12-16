@@ -5,7 +5,8 @@ never touched). On any line, whatever its language:
 - a case-insensitive exact match of a listed name takes the list's spelling, unless a
   one-word name is heard as a lower-case dictionary word ("will" stays for "Will");
 - names of 3+ words: exact (case-insensitive) phrase only.
-On English lines only (Roman Hindi and other languages get exact matches only):
+On English lines only (Roman Hindi and other languages get exact matches only, and
+common Roman Hindi words such as "sahi" are never fuzzy-corrected on English lines):
 - names of 4+ characters: a word within edit distance 1 of the name, only when the
   heard word is not a dictionary word or an inflection of one ("nodes" stays for
   "Node", "small" for "Smail"); two words joined without the space must match the name
@@ -66,6 +67,15 @@ taken tell than thank thanks that the their them then there these they thing thi
 those though thought three through time to today told too took try turn two up us use
 used very want was way we well went were what when where which while who why will with
 won't work would yeah yes yet you your
+""".split())
+
+
+# common Roman Hindi words: never fuzzy-corrected, even on a line marked English
+# (engines often tag Roman Hindi as en); an exact match of a listed name still applies
+ROMAN_HI = frozenset("""
+aaj abhi accha acha achha aur bas bahut bhai bhi bilkul chal chalo theek thik haan han hai
+hain ho hoga hum kab kal kaun kaise kitna kuch kya kyun kyon lekin mat mein main na nahi
+nahin par phir sab sahi samjha sach theek tha thi toh tum wala wo woh yaar yahan yeh
 """.split())
 
 
@@ -193,7 +203,8 @@ def correct(text: str, lang: str, names, words: frozenset[str] | set[str] | None
                 elif hl == low:  # a whole multi-word name: the phrase is the evidence
                     edits.append((i, k, name))
                     took = k
-                elif english and k == 2 and len(name) >= 4 and _lev1(hl, low):
+                elif (english and k == 2 and len(name) >= 4 and _lev1(hl, low)
+                      and not any(w in ROMAN_HI for w in hl.split())):
                     h = heard.split()
                     if (not any(_is_word(w, words) for w in h)
                             or not any(common(w) for w in h)):
@@ -210,7 +221,7 @@ def correct(text: str, lang: str, names, words: frozenset[str] | set[str] | None
                 if exact_ok(tok):
                     edits.append((i, 1, name))
                 took = 1
-            elif not english:
+            elif not english or tl in ROMAN_HI:
                 continue
             elif len(name) >= 4 and len(tl) >= 3 and _lev1(tl, low) and not _is_word(tl, words):
                 edits.append((i, 1, name))

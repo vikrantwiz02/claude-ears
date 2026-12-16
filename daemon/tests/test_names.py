@@ -71,6 +71,8 @@ def test_roman_hindi_line_takes_exact_matches_only():
     ("can Lee join", ["Dan Lee"], "en"),
     ("I will send it", ["Will"], "en"),  # a lower-case dictionary word that is also a name
     ("Rin se poochho", NAMES, "und"),  # unknown language: exact matches only
+    ("Sahi, can you check?", ["Sahil"], "en"),  # a Roman Hindi word on a line marked en
+    ("Nahi yaar, theek hai", ["Nahin", "Yaari"], "en"),
 ])
 def test_no_over_correction(heard, ns, lang):
     assert fix(heard, lang=lang, ns=ns) == (heard, [])
@@ -150,3 +152,9 @@ def test_line_fixes_round_trip_and_old_rows_still_parse(tmp_path):
     bad = events.parse_row('{"id":"a","rev":0,"start":0,"end":1,"speaker":"You","lang":"en",'
                            '"text":"t","status":"live","provider":"x","fixes":[{"from":1}]}')
     assert bad is not None and bad.fixes is None
+
+
+def test_roman_hindi_guard_keeps_the_good_cases():
+    assert fix("Riyya, is it ready?") == ("Riya, is it ready?", [{"from": "Riyya", "to": "Riya"}])
+    assert fix("Chin will ask.") == ("Qin will ask.", [{"from": "Chin", "to": "Qin"}])
+    assert fix("sahil said so", ns=["Sahil"]) == ("Sahil said so", [{"from": "sahil", "to": "Sahil"}])

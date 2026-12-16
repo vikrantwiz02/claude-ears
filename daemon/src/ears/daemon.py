@@ -628,6 +628,9 @@ class _Daemon:
             s = state.read()
             if s is None or Path(s.session).resolve() != self.session.resolve():
                 return
+            if "pause" not in (s.features or []) and any(
+                    sig == signal.SIGUSR1 for sig, _ in self._signals):
+                self._announce("pause")  # start's state.json write may have come after it
             self._set_paused(bool(s.paused))
         except Exception:
             log.exception("could not apply the pause switch")

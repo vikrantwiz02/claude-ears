@@ -100,6 +100,16 @@ def write(s: State) -> None:
         _write(s)
 
 
+def write_new(s: State) -> None:
+    """Write a new recording's state, keeping any features its daemon already noted
+    (it may get there first)."""
+    with _lock():
+        cur = read()
+        if cur is not None and cur.session == s.session and cur.features:
+            s.features = sorted(set(cur.features) | set(s.features or []))
+        _write(s)
+
+
 def update(fn: Callable[[State], State | None]) -> State | None:
     """Locked read-modify-write. No state or fn returning None: no write."""
     with _lock():

@@ -1041,6 +1041,18 @@ def test_start_writes_an_empty_feature_list(ready, root):
     assert state.read().features == []
 
 
+def test_start_never_clobbers_features_the_daemon_already_wrote(ready, root):
+    # re-review: the daemon may announce "pause" before start writes state.json
+    def spawn(cmd, **kw):
+        sess = cmd[cmd.index("--session") + 1]
+        state.write(state.State(pid=4242, session=sess, started_at=NOW, features=["pause"]))
+        return type("P", (), {"pid": 4242, "poll": lambda self: None})()
+
+    deps = make_deps(root, spawn=spawn)
+    assert cli.main(["start"], deps) == 0
+    assert state.read().features == ["pause"]
+
+
 def test_daemon_ignores_sigusr1_before_anything_else(ready, root, monkeypatch):
     seen = {}
 

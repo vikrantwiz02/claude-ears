@@ -1611,6 +1611,23 @@ async def test_daemon_says_it_supports_pause_once_its_handler_is_in(session, tmp
     assert signal.getsignal(signal.SIGUSR1) == old  # put back as it was
 
 
+async def test_daemon_announces_pause_again_if_start_wrote_state_after_it(session, tmp_path):
+    other = state.read()
+    state.write(state.State(pid=os.getpid(), session=str(tmp_path / "older"), started_at=1.0))
+    mic = _wav(tmp_path / "mic.wav", [0.5])
+    stop = asyncio.Event()
+    make = Maker(whisper_local=_local())
+    task = asyncio.create_task(_run(session, _capture("--hold", mic), make, stop_event=stop))
+    try:
+        await _until(lambda: (session / "status.json").exists())
+        other.features = []  # start's write lands after the daemon's first announcement
+        state.write(other)
+        await _until(lambda: "pause" in (state.read().features or []))
+    finally:
+        stop.set()
+    assert await task == 0
+
+
 async def test_sigusr1_rereads_the_pause_switch(session, tmp_path):
     mic = _wav(tmp_path / "mic.wav", [0.5])
     stop = asyncio.Event()

@@ -78,3 +78,141 @@ def test_forced_30s_cut_has_no_overlap(silero_model):
         assert e1 <= s2 + 1e-6, (e1, s2)
     for s, e, a in got:
         assert abs(len(a) / 2 / SR - (e - s)) < 0.01
+
+
+# --- SpeechGate: which audio goes to a cloud engine ------------------------------
+
+
+def _energy(window: np.ndarray) -> float:
+    """Model-free speech probability: loud = speech."""
+    return 1.0 if float(np.sqrt((window ** 2).mean())) > 0.01 else 0.0
+
+
+def _loud(seconds: float) -> np.ndarray:
+    rng = np.random.default_rng(1)
+    return (rng.standard_normal(int(seconds * SR)) * 3000).astype("int16")
+
+
+def _quiet(seconds: float) -> np.ndarray:
+    return np.zeros(int(seconds * SR), "int16")
+
+
+def _gate_run(audio: np.ndarray, chunk_s: float = 0.1, t0: float = 0.0, **kw):
+    gate = vad.SpeechGate(prob=_energy, **kw)
+    pcm = _pcm(audio)
+    step = max(2, int(chunk_s * SR) * 2)
+    out = []
+    for i in range(0, len(pcm), step):
+        out += gate.feed(pcm[i : i + step], t0 + i / 2 / SR)
+    return gate, out
+
+
+def _check_pieces(out, audio: np.ndarray, t0: float = 0.0):
+    """Every piece is the source audio at its time; pieces are in time order, disjoint."""
+    pcm = _pcm(audio)
+    for (t, b), nxt in zip(out, out[1:] + [None]):
+        a = int(round((t - t0) * SR)) * 2
+        assert pcm[a : a + len(b)] == b
+        if nxt is not None:
+            assert t + len(b) / 2 / SR <= nxt[0] + 1e-6
+
+
+def test_gate_silence_sends_nothing():
+    gate, out = _gate_run(_quiet(10))
+    assert out == [] and gate.intervals == [] and not gate.open
+
+
+def test_gate_sends_preroll_speech_and_hangover_only():
+    audio = np.concatenate([_quiet(5), _loud(2), _quiet(6)])
+    gate, out = _gate_run(audio)
+    _check_pieces(out, audio)
+    assert len(gate.intervals) == 1
+    (a, b), = gate.intervals
+    assert a == pytest.approx(5.0 - vad.PREROLL_S, abs=0.04)
+    assert b == pytest.approx(7.0 + vad.HANGOVER_S, abs=0.07)
+    assert vad.PREROLL_S >= 0.4 and vad.HANGOVER_S > 1.5  # ElevenLabs commits after 1.5 s
+    sent = sum(len(p) for _, p in out) / 2 / SR
+    assert sent == pytest.approx(b - a, abs=1e-6)
+    assert not gate.open
+
+
+def test_gate_long_gap_gives_two_runs_short_pause_one():
+    audio = np.concatenate([_quiet(1), _loud(1), _quiet(1.0), _loud(1), _quiet(10), _loud(1),
+                            _quiet(3)])
+    gate, out = _gate_run(audio)
+    _check_pieces(out, audio)
+    assert len(gate.intervals) == 2
+    (a1, b1), (a2, b2) = gate.intervals
+    assert a1 == pytest.approx(0.5, abs=0.04) and b1 == pytest.approx(4.0 + vad.HANGOVER_S, abs=0.07)
+    assert a2 == pytest.approx(14.0 - vad.PREROLL_S, abs=0.04)
+
+
+def test_gate_speech_at_start_has_no_preroll():
+    audio = np.concatenate([_loud(1), _quiet(4)])
+    gate, out = _gate_run(audio)
+    assert gate.intervals[0][0] == pytest.approx(0.0, abs=1e-6)
+    _check_pieces(out, audio)
+
+
+@pytest.mark.parametrize("chunk_s", [0.001, 0.02, 0.0321, 0.5, 3.0])
+def test_gate_result_does_not_depend_on_chunk_size(chunk_s):
+    audio = np.concatenate([_quiet(3), _loud(1.3), _quiet(5), _loud(0.4), _quiet(4)])
+    ref, _ = _gate_run(audio, chunk_s=0.1, t0=100.0)
+    gate, out = _gate_run(audio, chunk_s=chunk_s, t0=100.0)
+    _check_pieces(out, audio, t0=100.0)
+    assert len(gate.intervals) == len(ref.intervals) == 2
+    for (a, b), (c, d) in zip(gate.intervals, ref.intervals):
+        # decisions happen per 32 ms window; only the routing of a partial window differs
+        assert a == pytest.approx(c, abs=0.033) and b == pytest.approx(d, abs=0.033)
+
+
+def test_gate_passed_intersects_intervals():
+    audio = np.concatenate([_quiet(2), _loud(1), _quiet(8), _loud(1), _quiet(4)])
+    gate, _ = _gate_run(audio)
+    (a1, b1), (a2, b2) = gate.intervals
+    assert gate.passed(0.0, 100.0) == [(a1, b1), (a2, b2)]
+    assert gate.passed(2.0, a2 + 0.5) == [(2.0, b1), (a2, a2 + 0.5)]
+    assert gate.passed(b1, a2) == []
+    assert gate.passed(5.0, 5.0) == []
+
+
+def test_gate_new_position_drops_stale_preroll():
+    """A jump in time (not expected from the daemon) never sends audio from before it."""
+    gate = vad.SpeechGate(prob=_energy)
+    gate.feed(_pcm(_quiet(1)), 0.0)
+    out = gate.feed(_pcm(_loud(1)), 50.0)
+    assert out[0][0] == pytest.approx(50.0)
+
+
+def test_gate_speech_probability_from_silero(silero_model):
+    audio = np.concatenate([_quiet(4), _speech(2.0), _quiet(6)])
+    gate = vad.SpeechGate()
+    pcm = _pcm(audio)
+    out = []
+    for i in range(0, len(pcm), 16000):
+        out += gate.feed(pcm[i : i + 16000], i / 2 / SR)
+    assert len(gate.intervals) == 1
+    (a, b), = gate.intervals
+    assert a <= 4.0 - 0.3 and b >= 6.0 + 1.5
+    assert b - a < 5.0
+
+
+@pytest.mark.parametrize("kind", ["tone", "noise", "clicks"])
+def test_gate_does_not_stay_open_on_non_speech(silero_model, kind):
+    n = 30 * SR
+    rng = np.random.default_rng(7)
+    if kind == "tone":  # a held chord
+        t = np.arange(n) / SR
+        x = sum(np.sin(2 * np.pi * f * t) for f in (220, 277, 330)) * 3000
+    elif kind == "noise":
+        x = rng.standard_normal(n) * 1500
+    else:  # typing: short clicks at random intervals
+        x = np.zeros(n)
+        for at in rng.integers(0, n - 200, 120):
+            x[at : at + 160] = rng.standard_normal(160) * 8000
+    gate = vad.SpeechGate()
+    pcm = _pcm(x.astype("int16"))
+    for i in range(0, len(pcm), 16000):
+        gate.feed(pcm[i : i + 16000], i / 2 / SR)
+    sent = sum(b - a for a, b in gate.intervals)
+    assert sent < 0.25 * 30, (kind, sent)

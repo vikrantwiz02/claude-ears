@@ -38,6 +38,17 @@ def ensure_model() -> Path:
     return path
 
 
+def _load_session():
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.inter_op_num_threads = 1
+    opts.intra_op_num_threads = 1
+    return ort.InferenceSession(
+        str(ensure_model()), sess_options=opts, providers=["CPUExecutionProvider"]
+    )
+
+
 class Segmenter:
     """Feed contiguous PCM; get back (start, end, audio) for finished speech.
 
@@ -51,14 +62,7 @@ class Segmenter:
     MIN_SPEECH_S = 0.2
 
     def __init__(self, min_silence_ms: int = 500, max_segment_s: float = 30):
-        import onnxruntime as ort
-
-        opts = ort.SessionOptions()
-        opts.inter_op_num_threads = 1
-        opts.intra_op_num_threads = 1
-        self._session = ort.InferenceSession(
-            str(ensure_model()), sess_options=opts, providers=["CPUExecutionProvider"]
-        )
+        self._session = _load_session()
         self.min_silence = min_silence_ms / 1000
         self.max_segment = max_segment_s
         self._t0: float | None = None
@@ -173,3 +177,132 @@ class Segmenter:
         self._reset_stream()
         self._t0 = t_next
         return out
+
+
+# --- speech gate ------------------------------------------------------------------
+
+PREROLL_S = 0.5  # audio kept from before speech starts, so first syllables are sent
+# Sending goes on this long after the last speech: longer than the 1.5 s of silence
+# after which ElevenLabs commits a segment, so every utterance is still committed
+# (its client holds back up to 100 ms, so 1.8 s would leave little margin).
+HANGOVER_S = 2.0
+GATE_THRESHOLD = 0.5
+_EPS = 1e-4
+
+
+class SileroProb:
+    """Streaming Silero speech probability for consecutive 512-sample windows."""
+
+    def __init__(self):
+        self._session = _load_session()
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros(CONTEXT, dtype=np.float32)
+        self._sr = np.array(SAMPLE_RATE, dtype=np.int64)
+
+    def __call__(self, window: np.ndarray) -> float:
+        x = np.concatenate([self._context, window])[None, :]
+        out, self._state = self._session.run(
+            None, {"input": x, "state": self._state, "sr": self._sr})
+        self._context = x[0, -CONTEXT:]
+        return float(out[0, 0])
+
+
+class SpeechGate:
+    """Decides, per audio source, which audio is worth sending to a cloud engine.
+
+    Feed contiguous 16 kHz PCM with its session time; get back (t, pcm) pieces
+    to send. Audio is judged in 32 ms windows. While the gate is closed the last
+    PREROLL_S of audio waits in a ring buffer; a window with speech opens the
+    gate and sends that buffer first. The gate closes HANGOVER_S after the last
+    window with speech. Audio between two decisions follows the current state,
+    so nothing is held back while the gate is open.
+
+    `intervals` lists the session spans passed so far ([start, end], in order);
+    `passed(start, end)` intersects them with a span (for replays).
+    `prob` (a callable taking a float32 window, for tests) defaults to Silero.
+    """
+
+    def __init__(self, prob=None, preroll_s: float = PREROLL_S,
+                 hangover_s: float = HANGOVER_S, threshold: float = GATE_THRESHOLD):
+        self._prob = prob if prob is not None else SileroProb()
+        self._preroll = int(preroll_s * SAMPLE_RATE) * BYTES_PER_SAMPLE
+        self._hangover = hangover_s
+        self._threshold = threshold
+        self.open = False
+        self.intervals: list[list[float]] = []
+        self._ring = bytearray()
+        self._ring_t = 0.0  # session time of _ring[0]
+        self._win = bytearray()  # samples of the window being filled
+        self._next: float | None = None  # session time the next feed should start at
+        self._last_speech = float("-inf")
+
+    def feed(self, pcm: bytes, t: float) -> list[tuple[float, bytes]]:
+        if self._next is not None and abs(t - self._next) > 1e-3:
+            self._win.clear()  # not the audio we were judging: start over here
+            self._ring.clear()
+        self._next = t + len(pcm) / BYTES_PER_SAMPLE / SAMPLE_RATE
+        out: list[tuple[float, bytes]] = []
+        step = WINDOW * BYTES_PER_SAMPLE
+        pos = 0
+        while pos < len(pcm):
+            take = min(step - len(self._win), len(pcm) - pos)
+            chunk = pcm[pos : pos + take]
+            self._route(chunk, t + pos / BYTES_PER_SAMPLE / SAMPLE_RATE, out)
+            self._win += chunk
+            pos += take
+            if len(self._win) == step:
+                x = np.frombuffer(bytes(self._win), dtype="<i2").astype(np.float32) / 32768.0
+                self._win.clear()
+                self._decide(self._prob(x), t + pos / BYTES_PER_SAMPLE / SAMPLE_RATE, out)
+        return _merge(out)
+
+    def passed(self, start: float, end: float) -> list[tuple[float, float]]:
+        out = []
+        for a, b in self.intervals:
+            lo, hi = max(a, start), min(b, end)
+            if hi - lo > 1e-6:
+                out.append((lo, hi))
+        return out
+
+    def _route(self, chunk: bytes, t: float, out: list) -> None:
+        if self.open:
+            out.append((t, chunk))
+            self._extend(t, t + len(chunk) / BYTES_PER_SAMPLE / SAMPLE_RATE)
+            return
+        if not self._ring:
+            self._ring_t = t
+        self._ring += chunk
+        excess = len(self._ring) - self._preroll
+        if excess > 0:
+            del self._ring[:excess]
+            self._ring_t += excess / BYTES_PER_SAMPLE / SAMPLE_RATE
+
+    def _decide(self, p: float, now: float, out: list) -> None:
+        if p >= self._threshold:
+            self._last_speech = now
+            if not self.open:
+                self.open = True
+                if self._ring:
+                    ring, t = bytes(self._ring), self._ring_t
+                    self._ring.clear()
+                    out.append((t, ring))
+                    self._extend(t, t + len(ring) / BYTES_PER_SAMPLE / SAMPLE_RATE)
+        elif self.open and now - self._last_speech >= self._hangover - _EPS:
+            self.open = False
+
+    def _extend(self, a: float, b: float) -> None:
+        if self.intervals and abs(self.intervals[-1][1] - a) < _EPS:
+            self.intervals[-1][1] = b
+        else:
+            self.intervals.append([a, b])
+
+
+def _merge(pieces: list[tuple[float, bytes]]) -> list[tuple[float, bytes]]:
+    """Join pieces that follow each other in time."""
+    out: list[tuple[float, bytearray]] = []
+    for t, b in pieces:
+        if out and abs(out[-1][0] + len(out[-1][1]) / BYTES_PER_SAMPLE / SAMPLE_RATE - t) < _EPS:
+            out[-1][1].extend(b)
+        else:
+            out.append((t, bytearray(b)))
+    return [(t, bytes(b)) for t, b in out]

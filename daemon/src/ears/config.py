@@ -25,6 +25,7 @@ class Config:
     past_chats: bool = True  # the meeting window may search earlier Claude Code chats
     past_chats_days: int = 90  # only chats touched in this many days are indexed
     past_chats_exclude: list[str] = field(default_factory=list)  # project paths left out
+    cloud_speech_only: bool = True  # send a cloud engine only audio with speech in it
 
 
 LIVE_ANSWERS = ("questions", "trigger", "off")
@@ -52,7 +53,7 @@ def _num(v) -> bool:
 def _ok(name: str, v) -> bool:
     if name in ("languages", "providers", "wake_words", "past_chats_exclude"):
         return _str_list(v)
-    if name in ("local_only_default", "consent_ack", "past_chats"):
+    if name in ("local_only_default", "consent_ack", "past_chats", "cloud_speech_only"):
         return isinstance(v, bool)
     if name in ("audio_retention_days", "past_chats_days"):  # <= 0 would delete all past audio
         return isinstance(v, int) and not isinstance(v, bool) and v >= 1

@@ -114,3 +114,20 @@ def test_config_whisper_model_ok_names(ears_home):
     (ears_home / "config.toml").write_text('whisper_model = "large-v3.q5_0"\n')
     assert config.load().whisper_model == "large-v3.q5_0"
     assert config.last_warning() is None
+
+
+def test_config_cloud_speech_only_default_on(ears_home):
+    assert config.load().cloud_speech_only is True
+
+
+def test_config_cloud_speech_only_off(ears_home):
+    (ears_home / "config.toml").write_text("cloud_speech_only = false\n")
+    assert config.load().cloud_speech_only is False
+    assert config.last_warning() is None
+
+
+@pytest.mark.parametrize("v", ['"no"', "0", "1"])
+def test_config_cloud_speech_only_must_be_bool(ears_home, v):
+    (ears_home / "config.toml").write_text(f"cloud_speech_only = {v}\n")
+    assert config.load().cloud_speech_only is True
+    assert "cloud_speech_only" in config.last_warning()

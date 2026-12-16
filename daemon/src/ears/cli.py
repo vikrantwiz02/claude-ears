@@ -374,26 +374,39 @@ def cmd_attach(args, deps: Deps) -> int:
 # --- live answers ---------------------------------------------------------------
 
 
-def _channel_connected(deps: Deps) -> bool:
-    """A live-answer chat's channel server wrote its heartbeat recently."""
+def _channel(deps: Deps) -> dict | None:
+    """The heartbeat of a live-answer chat's channel server, if it is recent."""
     import json
 
     try:
         d = json.loads((paths.home() / "channel.json").read_text())
         beat, pid = d["heartbeat"], d["pid"]
         if not isinstance(pid, int) or isinstance(pid, bool) or not isinstance(beat, (int, float)):
-            return False
+            return None
     except Exception:
-        return False
-    return 0 <= deps.now() - beat <= CHANNEL_FRESH and deps.alive(pid)
+        return None
+    return d if 0 <= deps.now() - beat <= CHANNEL_FRESH and deps.alive(pid) else None
+
+
+def _folder(d: dict) -> str | None:
+    """The meeting window's folder from its heartbeat, with ~ for the home folder."""
+    cwd = d.get("cwd")
+    if not isinstance(cwd, str) or not cwd or any(c in cwd for c in "\r\n"):
+        return None
+    home = os.path.expanduser("~")
+    if cwd == home or cwd.startswith(home.rstrip("/") + "/"):
+        return "~" + cwd[len(home.rstrip("/")):]
+    return cwd
 
 
 def _live_line(s: state.State, deps: Deps) -> str:
     if not s.live:
         return "live answers: off (turn on with /listen live on)"
     mode = ", wake word only" if config.load().live_answers == "trigger" else ""
-    if _channel_connected(deps):
-        return f"live answers: on{mode} (connected)"
+    d = _channel(deps)
+    if d is not None:
+        folder = _folder(d)
+        return f"live answers: on{mode} (connected{f' · folder {folder}' if folder else ''})"
     return (f"live answers: on{mode} (no meeting window connected; start one in another terminal "
             f"with: {LIVE_LAUNCH} — it only answers, so keep running /listen in an ordinary window)")
 

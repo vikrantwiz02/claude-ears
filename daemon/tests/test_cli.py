@@ -798,9 +798,9 @@ NOT_CONNECTED = ("live answers: on (no meeting window connected; start one in an
                  f"with: {LAUNCH} — it only answers, so keep running /listen in an ordinary window)")
 
 
-def heartbeat(home, age, pid=777):
+def heartbeat(home, age, pid=777, **extra):
     (home / "channel.json").write_text(json.dumps({"pid": pid, "started_at": NOW - 100,
-                                                   "heartbeat": NOW - age}))
+                                                   "heartbeat": NOW - age, **extra}))
 
 
 def test_launch_command_constant():
@@ -896,6 +896,25 @@ def test_status_live_off_and_trigger_mode(ears_home, root):
     deps = make_deps(root)
     cli.main(["status"], deps)
     assert deps.lines[1] == "live answers: on, wake word only (connected)"
+
+
+def test_status_live_line_names_the_meeting_folder(ears_home, root):
+    from pathlib import Path
+
+    write_state(ears_home / "sessions" / "a", mode="mic")
+    heartbeat(ears_home, age=2, cwd=str(Path.home() / "Documents" / "shop"))
+    deps = make_deps(root)
+    cli.main(["status"], deps)
+    assert deps.lines[1] == "live answers: on (connected · folder ~/Documents/shop)"
+    heartbeat(ears_home, age=2, cwd="/srv/meetings")
+    deps = make_deps(root)
+    cli.main(["live"], deps)
+    assert deps.lines == ["live answers: on (connected · folder /srv/meetings)"]
+    for bad in (None, 5, "/x\nfake line", ""):
+        heartbeat(ears_home, age=2, cwd=bad)
+        deps = make_deps(root)
+        cli.main(["live"], deps)
+        assert deps.lines == ["live answers: on (connected)"], bad
 
 
 def test_status_not_recording_has_no_live_line(ears_home, root):

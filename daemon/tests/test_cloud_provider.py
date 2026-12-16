@@ -994,6 +994,19 @@ async def test_unanswered_audio_is_not_retired_quietly(fast_retire):
     assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
 
 
+async def test_three_seconds_unanswered_is_an_error(fast_retire):
+    """A healthy socket answers within about 1 s of speech (first partial ~0.8 s in,
+    then every 0.2-0.4 s, commit 1.5 s into silence): 3 s with no answer is lost."""
+    async with DeafServer() as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 16000 * 3, 0.0)
+        got = await asyncio.wait_for(_collect(p), 5)
+        assert not p._conn.retired
+        await p.close()
+    assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
+
+
 async def test_send_after_unanswered_audio_raises(fast_retire, monkeypatch):
     monkeypatch.setattr(el, "WATCH_EVERY", 60.0)  # only send() notices
     async with DeafServer() as srv:

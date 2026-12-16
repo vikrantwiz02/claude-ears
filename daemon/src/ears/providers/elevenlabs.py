@@ -51,12 +51,13 @@ WATCH_EVERY = 0.25  # s between checks for a quiet socket
 # gate cut its last few ms), not to speech after the gated gap.
 BOUNDARY_SLACK_S = 0.3
 WORD_TIME_SLACK_S = 0.5  # word time past the audio sent on its socket: log it
-# A healthy socket answers speech with partials every 0.2-0.4 s and commits about
-# 1.5 s into silence (seen live), so it never leaves more than about 2.5 s of sent
-# audio unanswered (pre-roll plus hangover of a run with no words). More than this
-# and the service may never have heard it: hanging up quietly, or taking its close
-# as idle, would lose that speech, so it is a network error (the daemon replays).
-UNANSWERED_MAX_S = 3.5
+# Seen live: the first partial comes about 0.8 s into speech, then partials every
+# 0.2-0.4 s, and the commit about 1.5 s into silence; with the 2.0 s hangover a
+# healthy socket leaves at most about 0.5-1 s of sent audio unanswered. More than
+# this and the service may never have heard it: hanging up quietly, or taking its
+# close as idle, would lose that speech, so it is a network error (the daemon
+# replays).
+UNANSWERED_MAX_S = 2.0
 
 # ElevenLabs returns ISO 639-3 codes for batch; we store ISO 639-1 where one exists.
 _ISO3_TO_ISO1 = {

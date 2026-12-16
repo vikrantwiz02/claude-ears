@@ -978,3 +978,45 @@ def test_status_without_cloud_audio_has_no_sent_line(ears_home, root):
     deps = make_deps(root)
     cli.main(["status"], deps)
     assert not any("sent to the cloud" in l for l in deps.lines)
+
+
+# --- pause / resume (0.4) -----------------------------------------------------------------
+
+
+def test_pause_and_resume_switch_state_and_poke_the_daemon(ears_home, root):
+    write_state(ears_home / "sessions" / "a")
+    sent = []
+    deps = make_deps(root, kill=lambda pid, sig: sent.append((pid, sig)))
+    assert cli.main(["pause"], deps) == 0
+    s = state.read()
+    assert s.paused is True and s.paused_at == NOW
+    assert sent == [(4242, signal.SIGUSR1)]
+    assert deps.lines[0].startswith("⏸ Paused")
+    deps = make_deps(root, kill=lambda pid, sig: sent.append((pid, sig)))
+    assert cli.main(["pause"], deps) == 0
+    assert deps.lines == ["Already paused. Resume with /listen resume."]
+    deps = make_deps(root, kill=lambda pid, sig: sent.append((pid, sig)))
+    assert cli.main(["resume"], deps) == 0
+    assert state.read().paused is False and state.read().paused_at is None
+    assert deps.lines[0].startswith("● Resumed")
+    assert len(sent) == 2
+    deps = make_deps(root)
+    assert cli.main(["resume"], deps) == 0
+    assert deps.lines == ["Not paused."]
+
+
+def test_pause_when_not_recording(ears_home, root):
+    deps = make_deps(root)
+    assert cli.main(["pause"], deps) == 1
+    assert deps.lines == ["Not recording."]
+    write_state(ears_home / "sessions" / "a", stopped_at=NOW - 5)
+    deps = make_deps(root)
+    assert cli.main(["resume"], deps) == 1
+    assert state.read().paused is False
+
+
+def test_status_shows_paused(ears_home, root):
+    write_state(ears_home / "sessions" / "a", mode="mic", paused=True, paused_at=NOW - 65)
+    deps = make_deps(root)
+    cli.main(["status"], deps)
+    assert deps.lines[0].endswith("· paused for 00:01:05")

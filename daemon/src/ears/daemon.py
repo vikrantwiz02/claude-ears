@@ -52,6 +52,13 @@ pending lines cover only those spans, and gated-off audio is never a gap. The
 engine maps its own audio clock back to session time (the client sends each
 piece with its session time). If the gate cannot load, everything is sent.
 
+Pause (`ears pause`, state.json `paused`, applied on SIGUSR1 or the next ticker round):
+incoming audio is replaced by silence before anything else sees it, so the FLAC files
+and session time keep their length but hold none of it; cloud engines get nothing for
+the paused spans (they are cut out, like gated-off audio), the local engine gets the
+silence, which it never transcribes. A `— paused HH:MM:SS–HH:MM:SS —` marker line
+(speaker "ears") goes to live.jsonl and status.json says `paused`.
+
 Speaker labels: `Others-N` is keyed by (engine instance, provider speaker id),
 because a new cloud session numbers its speakers afresh. So after a failover
 or reconnect the same person can get a new N.
@@ -205,6 +212,9 @@ class _Daemon:
         self.capture_warning: str | None = None
         self.speech_only = True  # config cloud_speech_only
         self.gate_warned = False
+        self.paused = False
+        self.paused_spans: dict[int, list[list[float]]] = {}  # source -> paused session spans
+        self.pause_mark: Line | None = None
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -252,12 +262,14 @@ class _Daemon:
         self.store = AudioStore(self.session)
         self._caplog = open(self.session / "capture.log", "ab")
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig, handler in ((signal.SIGTERM, self.stop.set), (signal.SIGINT, self.stop.set),
+                             (signal.SIGUSR1, self._reload)):
             try:
-                loop.add_signal_handler(sig, self.stop.set)
+                loop.add_signal_handler(sig, handler)
                 self._signals.append(sig)
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
+        self._reload()
         log.info("recording %s mode=%s local_only=%s", self.session, self.mode, self.local_only)
 
     def _fix_partial_line(self) -> None:
@@ -296,7 +308,8 @@ class _Daemon:
             t.cancel()
         await asyncio.gather(*leftovers, return_exceptions=True)
         self._mark_uncovered()
-        for step in (self._romanize_fallback, self._close_dropped, self._close_ledger, self._close_store,
+        for step in (self._romanize_fallback, self._close_dropped, self._close_pause,
+                     self._close_ledger, self._close_store,
                      self._write_transcript, self._write_status, self._mark_stopped):
             try:
                 step()
@@ -548,6 +561,15 @@ class _Daemon:
             n -= k
 
     def _ingest(self, src: int, pcm: bytes) -> None:
+        if self.paused:  # nothing of the paused audio is kept, sent or transcribed
+            a = self.samples.get(src, 0) / RATE
+            b = a + len(pcm) // 2 / RATE
+            spans = self.paused_spans.setdefault(src, [])
+            if spans and abs(spans[-1][1] - a) < 1e-6:
+                spans[-1][1] = b
+            else:
+                spans.append([a, b])
+            pcm = bytes(len(pcm))
         try:
             self.store.write(src, pcm)
         except Exception as e:
@@ -563,6 +585,79 @@ class _Daemon:
         if not s.woken:
             s.woken = True
             s.q.put_nowait(("audio",))
+
+    # --- pause -----------------------------------------------------------------
+
+    def _reload(self) -> None:
+        """Apply the pause switch from state.json (this recording's only)."""
+        try:
+            s = state.read()
+            if s is None or Path(s.session).resolve() != self.session.resolve():
+                return
+            self._set_paused(bool(s.paused))
+        except Exception:
+            log.exception("could not apply the pause switch")
+
+    def session_time(self) -> float:
+        return max(self.samples.values(), default=0) / RATE
+
+    def _set_paused(self, on: bool) -> None:
+        if on == self.paused:
+            return
+        self.paused = on
+        t = self.session_time()
+        if on:
+            self.pause_mark = Line(id=f"p-{uuid.uuid4().hex[:8]}", rev=0, start=t, end=t,
+                                   speaker=transcript.MARK_SPEAKER, lang="und",
+                                   text=f"— paused since {transcript._stamp(t)} —",
+                                   status="final", provider="ears")
+            self.append(0, self.pause_mark)
+            log.info("paused at %.1f s", t)
+        else:
+            self._close_pause()
+            log.info("resumed at %.1f s", t)
+        try:
+            self._write_status()
+        except Exception:
+            log.exception("could not write status.json")
+
+    def _close_pause(self) -> None:
+        mark, self.pause_mark = self.pause_mark, None
+        if mark is None:
+            return
+        end = max(self.session_time(), mark.start)
+        self.append(0, replace(mark, rev=mark.rev + 1, end=end,
+                               text=f"— paused {transcript._stamp(mark.start)}–"
+                                    f"{transcript._stamp(end)} —"))
+
+    def unpaused(self, src: int, a: float, b: float) -> list[tuple[float, float]]:
+        """[a, b) without the spans that were paused."""
+        out = [(a, b)]
+        for pa, pb in self.paused_spans.get(src, ()):
+            nxt = []
+            for x, y in out:
+                if pb <= x or pa >= y:
+                    nxt.append((x, y))
+                    continue
+                if pa > x:
+                    nxt.append((x, pa))
+                if pb < y:
+                    nxt.append((pb, y))
+            out = nxt
+        return [(x, y) for x, y in out if y - x > 1e-6]
+
+    def cut_paused(self, src: int, parts: list[tuple[float, bytes]]) -> list[tuple[float, bytes]]:
+        """Audio pieces without their paused stretches (for cloud engines)."""
+        if not self.paused_spans.get(src):
+            return parts
+        out = []
+        for t, pcm in parts:
+            for a, b in self.unpaused(src, t, t + len(pcm) / 2 / RATE):
+                i = int(round((a - t) * RATE)) * 2
+                j = min(len(pcm), int(round((b - t) * RATE)) * 2)
+                if j > i:
+                    out.append((t + i / 2 / RATE, pcm[i:j]))
+        return out
 
     # --- lines ---------------------------------------------------------------
 
@@ -650,6 +745,7 @@ class _Daemon:
         while True:
             await asyncio.sleep(RETRY_S)
             try:
+                self._reload()
                 for s in self.sources.values():
                     if not s.ticked:
                         s.ticked = True
@@ -764,6 +860,7 @@ class _Daemon:
             "warnings": warnings,
             "error": self.error,
             "stopped": self.stop.is_set(),
+            "paused": self.paused,
         }
         path = self.session / "status.json"
         tmp = path.with_name(f".status.json.{os.getpid()}.{uuid.uuid4().hex}.tmp")
@@ -968,6 +1065,8 @@ class _Source:
                     todo = [(t, piece)]
                 else:  # after a failover the replay has sent everything before t
                     todo = _clip(parts, max(t, self.floor) if retry else self.floor)
+                if inst.name != LOCAL:
+                    todo = self.d.cut_paused(self.idx, todo)
                 sent = 0
                 try:
                     for pt, pcm in todo:
@@ -995,7 +1094,9 @@ class _Source:
             log.exception("source %s: delivering audio failed", SOURCE_NAMES[self.idx])
         finally:
             try:
-                if not accounted:
+                if not accounted and not self.d.unpaused(self.idx, t, end):
+                    pass  # paused: there is nothing to transcribe later either
+                elif not accounted:
                     if parts is not None:  # no engine: only what the gate passed is pending
                         self._gap_spans([(pt, pt + len(pcm) / 2 / RATE)
                                          for pt, pcm in _clip(parts, self.floor)])
@@ -1011,6 +1112,8 @@ class _Source:
             spans = self.gate.passed(start, end)
         else:
             spans = [(start, end)]
+        if inst.name != LOCAL:
+            spans = [p for a, b in spans for p in self.d.unpaused(self.idx, a, b)]
         for a, b in spans:
             if not await self._send_one_span(inst, a, b):
                 return False

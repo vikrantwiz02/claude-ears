@@ -26,6 +26,8 @@ class State:
     attached: list[str] = field(default_factory=list)
     error: str | None = None
     live: bool = True  # live answers for this recording (/listen live on|off)
+    paused: bool = False  # /listen pause: the daemon drops audio until resumed
+    paused_at: float | None = None
 
 
 def _is_num(v) -> bool:
@@ -63,6 +65,10 @@ def read() -> State | None:
             return None
         if not isinstance(d.get("live", True), bool):
             d.pop("live")  # a bad value only loses the switch, not the whole state
+        if not isinstance(d.get("paused", False), bool):
+            d.pop("paused")
+        if d.get("paused_at") is not None and not _is_num(d.get("paused_at")):
+            d.pop("paused_at")
         names = {f.name for f in fields(State)}
         return State(**{k: v for k, v in d.items() if k in names})
     except Exception:

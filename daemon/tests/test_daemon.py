@@ -1641,14 +1641,30 @@ async def test_romanized_revision_is_corrected_too(session, tmp_path, ears_home,
     (ears_home / "config.toml").write_text('names = ["Qin"]\nproviders = ["whisper_local"]\n')
 
     async def fake(texts):
-        return ["Rin se poochho" for _ in texts], [True] * len(texts)
+        return ["qin se poochho" for _ in texts], [True] * len(texts)
 
     monkeypatch.setattr(romanize, "romanize_each", fake)
     mic = _wav(tmp_path / "mic.wav", ["hi", 1.0])
     make = Maker(whisper_local=_local((HI, "hi")))
     assert await _run(session, _capture(mic), make) == 0
     (line,) = events.latest(session)
-    assert line.text == "Qin se poochho" and line.fixes == [{"from": "Rin", "to": "Qin"}]
+    assert line.text == "Qin se poochho" and line.fixes == [{"from": "qin", "to": "Qin"}]
+
+
+async def test_romanized_revision_keeps_the_earlier_fixes(session, tmp_path, ears_home,
+                                                          monkeypatch, no_dictionary):
+    # review I4: a later revision never loses what was heard before a correction
+    (ears_home / "config.toml").write_text('names = ["Qin"]\nproviders = ["whisper_local"]\n')
+
+    async def fake(texts):
+        return ["Qin se poochho" for _ in texts], [True] * len(texts)
+
+    monkeypatch.setattr(romanize, "romanize_each", fake)
+    mic = _wav(tmp_path / "mic.wav", ["hi", 1.0])
+    make = Maker(whisper_local=_local(("qin से पूछो", "hi")))
+    assert await _run(session, _capture(mic), make) == 0
+    (line,) = events.latest(session)
+    assert line.text == "Qin se poochho" and line.fixes == [{"from": "qin", "to": "Qin"}]
 
 
 async def test_cloud_engines_get_the_names_as_keyterms(session, tmp_path, ears_home):

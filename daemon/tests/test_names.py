@@ -4,8 +4,9 @@ import pytest
 
 from ears import config, events, names
 
-WORDS = {"small", "chin", "kin", "choral", "design", "lab", "is", "the", "a", "mail", "my",
-         "send", "it", "to", "inn"}
+WORDS = {"small", "chin", "kin", "choral", "design", "lab", "lap", "is", "the", "a", "mail", "my",
+         "send", "it", "to", "inn", "node", "strip", "three", "are", "down", "took", "call", "can",
+         "join", "i", "will", "hai"}
 NAMES = ["Qin", "Chiral", "Design Lab", "E2E", "Smail", "Riya"]
 
 
@@ -53,10 +54,51 @@ def test_devanagari_and_japanese_are_never_touched():
     assert fix(mixed, lang="ja") == ("キラルとChiral", [{"from": "chiral", "to": "Chiral"}])
 
 
-def test_roman_hindi_line_is_corrected():
+def test_roman_hindi_line_takes_exact_matches_only():
+    # review I4: Roman Hindi words are not English; only a listed name, exactly, is fixed
     assert fix("Rin se poochho, design lap ready hai", lang="hi") == (
+        "Rin se poochho, design lap ready hai", [])
+    assert fix("qin se poochho, design lab ready hai", lang="hi") == (
         "Qin se poochho, Design Lab ready hai",
-        [{"from": "Rin", "to": "Qin"}, {"from": "design lap", "to": "Design Lab"}])
+        [{"from": "qin", "to": "Qin"}, {"from": "design lab", "to": "Design Lab"}])
+
+
+@pytest.mark.parametrize("heard,ns,lang", [
+    ("three nodes are down", ["Node"], "en"),  # inflection of a dictionary word
+    ("the strips", ["Stripe"], "en"),
+    ("sahi hai yaar", ["Sahil"], "hi"),  # Roman Hindi
+    ("Tim took the call", ["Tim Cook"], "en"),  # a common word in a two-word name
+    ("can Lee join", ["Dan Lee"], "en"),
+    ("I will send it", ["Will"], "en"),  # a lower-case dictionary word that is also a name
+    ("Rin se poochho", NAMES, "und"),  # unknown language: exact matches only
+])
+def test_no_over_correction(heard, ns, lang):
+    assert fix(heard, lang=lang, ns=ns) == (heard, [])
+
+
+REAL = "/usr/share/dict/words"
+
+
+@pytest.mark.skipif(not __import__("os").path.exists(REAL), reason="no system dictionary")
+@pytest.mark.parametrize("heard,ns,lang", [
+    ("three nodes are down", ["Node"], "en"),
+    ("the strips", ["Stripe"], "en"),
+    ("sahi hai yaar", ["Sahil"], "hi"),
+    ("Tim took the call", ["Tim Cook"], "en"),
+    ("can Lee join", ["Dan Lee"], "en"),
+    ("I will send it", ["Will"], "en"),
+    ("we stopped the builds", ["Build"], "en"),
+])
+def test_no_over_correction_with_the_real_dictionary(heard, ns, lang):
+    assert names.correct(heard, lang, ns) == (heard, [])
+
+
+@pytest.mark.skipif(not __import__("os").path.exists(REAL), reason="no system dictionary")
+def test_good_cases_with_the_real_dictionary():
+    assert names.correct("Rin, can you check?", "en", ["Qin"])[0] == "Qin, can you check?"
+    assert names.correct("Chin will ask.", "en", ["Qin"])[0] == "Qin will ask."
+    assert names.correct("The Chirel app is live.", "en", ["Chiral"])[0] == "The Chiral app is live."
+    assert names.correct("the design lap flow", "en", ["Design Lab"])[0] == "the Design Lab flow"
 
 
 def test_short_and_odd_names_are_safe():

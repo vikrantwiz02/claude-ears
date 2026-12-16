@@ -1,15 +1,22 @@
 """Names list: transcript finals corrected toward the user's spelling of names and terms.
 
 Rules (only Latin-letter words are ever looked at; Devanagari and Japanese text is
-never touched):
-- any name, any length: a case-insensitive exact match takes the list's spelling;
-- names of 4+ characters: a word, or two adjacent words, within edit distance 1 of the
-  name (two words joined without the space must match exactly), unless the heard word
-  is a dictionary word (so "small" never becomes "Smail");
-- 3-character names: a small consonant-swap table at the start of the word ("Rin",
-  "Chin", "Tsin" -> "Qin"); a dictionary word only when it is capitalised;
+never touched). On any line, whatever its language:
+- a case-insensitive exact match of a listed name takes the list's spelling, unless a
+  one-word name is heard as a lower-case dictionary word ("will" stays for "Will");
 - names of 3+ words: exact (case-insensitive) phrase only.
-Each change is reported as {"from": heard, "to": name}. Standard library only.
+On English lines only (Roman Hindi and other languages get exact matches only):
+- names of 4+ characters: a word within edit distance 1 of the name, only when the
+  heard word is not a dictionary word or an inflection of one ("nodes" stays for
+  "Node", "small" for "Smail"); two words joined without the space must match the name
+  exactly, and neither may be a common word;
+- two-word names: a heard pair within edit distance 1 of the name, when both words are
+  non-dictionary words, or when neither is a common word ("Tim took" stays for "Tim
+  Cook", "design lap" becomes "Design Lab");
+- 3-character names: a small consonant-swap table at the start of the word ("Rin",
+  "Chin", "Tsin" -> "Qin"); a dictionary word only when it is capitalised.
+Each change is reported as {"from": heard, "to": name}; callers keep these with the line
+so what was heard is never lost. Standard library only.
 """
 
 import re
@@ -43,6 +50,23 @@ SWAPS = {
     "s": ("sh", "z", "x"),
     "y": ("j",),
 }
+
+
+# frequent English words: never part of a fuzzy two-word or joined match
+COMMON = frozenset("""
+a about after again all also am an and any are as ask asked at away back be because been
+before being best better big both but by call called came can can't come could day did
+didn't do does doesn't doing done don't down each even ever every few find first for from
+gave get gets give go goes going gone good got great had has have he her here him his how
+i if in into is isn't it its it's just keep kind know last least left less let like little
+long look looked lot made make many may me mean might more most much must my need never
+new next no not now of off oh ok okay old on once one only or other our out over own part
+put said same saw say see seem set she should show side so some still such sure take
+taken tell than thank thanks that the their them then there these they thing think this
+those though thought three through time to today told too took try turn two up us use
+used very want was way we well went were what when where which while who why will with
+won't work would yeah yes yet you your
+""".split())
 
 
 def dictionary() -> frozenset[str]:
@@ -85,6 +109,33 @@ def _lev1(a: str, b: str) -> bool:
     return a[i:] == b[i + 1:]
 
 
+def _forms(w: str) -> set[str]:
+    """w and the stems it may be an inflection of (plural, -s, -ed, -ing)."""
+    out = {w}
+    if w.endswith("'s") or w.endswith("’s"):
+        out.add(w[:-2])
+    if w.endswith("s") and len(w) > 3:
+        out.add(w[:-1])
+        if w.endswith("es"):
+            out.add(w[:-2])
+        if w.endswith("ies"):
+            out.add(w[:-3] + "y")
+    for suf in ("ed", "ing"):
+        if w.endswith(suf) and len(w) > len(suf) + 2:
+            stem = w[:-len(suf)]
+            out |= {stem, stem + "e"}
+            if len(stem) > 2 and stem[-1] == stem[-2]:
+                out.add(stem[:-1])  # stopped -> stop
+            if suf == "ed" and stem.endswith("i"):
+                out.add(stem[:-1] + "y")  # tried -> try
+    return out
+
+
+def _is_word(w: str, words) -> bool:
+    """A dictionary word, or an inflection of one."""
+    return any(f in words for f in _forms(w.lower()) if len(f) >= 2)
+
+
 def _swaps(name: str) -> set[str]:
     low = name.lower()
     for onset in sorted(SWAPS, key=len, reverse=True):
@@ -101,6 +152,7 @@ def correct(text: str, lang: str, names, words: frozenset[str] | set[str] | None
     if not ns or not text:
         return text, []
     words = dictionary() if words is None else words
+    english = (lang or "").lower().startswith("en")
     toks = [(m.start(), m.end(), m.group()) for m in _TOKEN.finditer(text)]
     if not toks:
         return text, []
@@ -115,6 +167,14 @@ def correct(text: str, lang: str, names, words: frozenset[str] | set[str] | None
                 return None
         return " ".join(t[2] for t in toks[i:i + k])
 
+    def exact_ok(tok: str) -> bool:
+        """A one-word case-insensitive match may be applied: not a lower-case dictionary
+        word (which is far more likely the word than the name)."""
+        return not (tok.islower() and _is_word(tok, words))
+
+    def common(w: str) -> bool:
+        return w.lower() in COMMON
+
     by_words = sorted(ns, key=lambda n: -len(n.split()))
     edits: list[tuple[int, int, str]] = []
     i = 0
@@ -127,11 +187,18 @@ def correct(text: str, lang: str, names, words: frozenset[str] | set[str] | None
                 heard = run(i, k)
                 if heard is None:
                     continue
+                hl = heard.lower()
                 if heard == name:
                     took = k
-                elif heard.lower() == low or (k == 2 and len(name) >= 4 and _lev1(heard.lower(), low)):
+                elif hl == low:  # a whole multi-word name: the phrase is the evidence
                     edits.append((i, k, name))
                     took = k
+                elif english and k == 2 and len(name) >= 4 and _lev1(hl, low):
+                    h = heard.split()
+                    if (not any(_is_word(w, words) for w in h)
+                            or not any(common(w) for w in h)):
+                        edits.append((i, k, name))
+                        took = k
                 if took:
                     break
                 continue
@@ -140,17 +207,21 @@ def correct(text: str, lang: str, names, words: frozenset[str] | set[str] | None
             if tok == name:
                 took = 1
             elif tl == low:
+                if exact_ok(tok):
+                    edits.append((i, 1, name))
+                took = 1
+            elif not english:
+                continue
+            elif len(name) >= 4 and len(tl) >= 3 and _lev1(tl, low) and not _is_word(tl, words):
                 edits.append((i, 1, name))
                 took = 1
-            elif len(name) >= 4 and len(tl) >= 3 and _lev1(tl, low) and tl not in words:
-                edits.append((i, 1, name))
-                took = 1
-            elif len(name) == 3 and tl in _swaps(name) and (tl not in words or tok[0].isupper()):
+            elif len(name) == 3 and tl in _swaps(name) and (not _is_word(tl, words) or tok[0].isupper()):
                 edits.append((i, 1, name))
                 took = 1
             else:
                 pair = run(i, 2)
-                if pair is not None and len(name) >= 4 and pair.replace(" ", "").lower() == low:
+                if (pair is not None and len(name) >= 4 and pair.replace(" ", "").lower() == low
+                        and not any(common(w) for w in pair.split())):
                     edits.append((i, 2, name))
                     took = 2
             if took:

@@ -753,6 +753,7 @@ class _Daemon:
             out, oks = [romanize.fallback(l.text) for l in batch], [False] * len(batch)
         for line, text, ok in zip(batch, out, oks):
             text, fixes = self.fix_names(text, line.lang)
+            fixes = _merge_fixes(line.fixes, fixes)  # what was heard before stays on record
             new = replace(line, rev=line.rev + 1, text=text, fixes=fixes,
                           status="final" if ok else "uncorrected")
             try:
@@ -1444,3 +1445,12 @@ class _Source:
             if speech:
                 self._pending_line(a, b)
         self.covered = max(self.covered, end)
+
+
+def _merge_fixes(old: list[dict] | None, new: list[dict] | None) -> list[dict] | None:
+    """Earlier corrections of a line, then the new ones (no repeats)."""
+    out: list[dict] = []
+    for f in (old or []) + (new or []):
+        if f not in out:
+            out.append(f)
+    return out or None

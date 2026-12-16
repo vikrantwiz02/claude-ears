@@ -213,6 +213,7 @@ class _Daemon:
         self.speech_only = True  # config cloud_speech_only
         self.gate_warned = False
         self.paused = False
+        self.paused_at: float | None = None  # state.json's paused_at while paused
         self.mic_local = False  # config mic_local: the mic never goes to a cloud engine
         self.spellings: list[str] = []  # config names: finals are corrected toward these
         self.paused_spans: dict[int, list[list[float]]] = {}  # source -> paused session spans
@@ -599,6 +600,25 @@ class _Daemon:
 
     # --- pause -----------------------------------------------------------------
 
+    def _restore_pause(self) -> None:
+        """Write this recording's pause switch and features back into a state.json that
+        a writer without them (an older ears) rewrote."""
+        me = self.session.resolve()
+        has_handler = any(sig == signal.SIGUSR1 for sig, _ in self._signals)
+
+        def put(s: state.State):
+            try:
+                if Path(s.session).resolve() != me or s.features is not None:
+                    return None
+            except OSError:
+                return None
+            s.paused = self.paused
+            s.paused_at = (self.paused_at or time.time()) if self.paused else None
+            s.features = ["pause"] if has_handler else []
+            return s
+
+        state.update(put)
+
     def _announce(self, feature: str) -> None:
         """Note in state.json (this recording's only) that the daemon can now do this."""
         me = self.session.resolve()
@@ -628,9 +648,16 @@ class _Daemon:
             s = state.read()
             if s is None or Path(s.session).resolve() != self.session.resolve():
                 return
-            if "pause" not in (s.features or []) and any(
+            if s.features is None:
+                # rewritten by an older ears, which knows nothing of pause: never take
+                # "not paused" from it; put this recording's own switch back instead
+                self._restore_pause()
+                return
+            if "pause" not in s.features and any(
                     sig == signal.SIGUSR1 for sig, _ in self._signals):
                 self._announce("pause")  # start's state.json write may have come after it
+            if s.paused and s.paused_at is not None:
+                self.paused_at = s.paused_at
             self._set_paused(bool(s.paused))
         except Exception:
             log.exception("could not apply the pause switch")
@@ -643,6 +670,10 @@ class _Daemon:
             return
         self.paused = on
         t = self.session_time()
+        if not on:
+            self.paused_at = None
+        elif self.paused_at is None:
+            self.paused_at = time.time()
         if on:
             self.pause_mark = Line(id=f"p-{uuid.uuid4().hex[:8]}", rev=0, start=t, end=t,
                                    speaker=transcript.MARK_SPEAKER, lang="und",

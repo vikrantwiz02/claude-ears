@@ -1628,6 +1628,33 @@ async def test_daemon_announces_pause_again_if_start_wrote_state_after_it(sessio
     assert await task == 0
 
 
+async def test_state_rewritten_by_an_older_ears_does_not_resume_a_paused_recording(
+        session, tmp_path, ears_home):
+    # final review I-3: a 0.2.2 cli rewrites state.json without paused/paused_at/features
+    mic = _wav(tmp_path / "mic.wav", [0.5])
+    stop = asyncio.Event()
+    make = Maker(whisper_local=_local())
+    task = asyncio.create_task(_run(session, _capture("--hold", mic), make, stop_event=stop))
+    try:
+        await _until(lambda: "pause" in (state.read().features or []))
+        await _until(lambda: (session / "status.json").exists())
+        state.update(lambda s: setattr(s, "paused", True) or setattr(s, "paused_at", 123.0) or s)
+        await _until(lambda: json.loads((session / "status.json").read_text()).get("paused") is True)
+        raw = json.loads((ears_home / "state.json").read_text())
+        for k in ("paused", "paused_at", "features"):
+            raw.pop(k)
+        (ears_home / "state.json").write_text(json.dumps(raw))
+        os.kill(os.getpid(), signal.SIGUSR1)
+        await _until(lambda: "pause" in (state.read().features or []))
+        await asyncio.sleep(0.6)  # a few ticker rounds
+        assert json.loads((session / "status.json").read_text()).get("paused") is True
+        s = state.read()
+        assert s.paused is True and s.paused_at == 123.0 and "pause" in s.features
+    finally:
+        stop.set()
+    assert await task == 0
+
+
 async def test_sigusr1_rereads_the_pause_switch(session, tmp_path):
     mic = _wav(tmp_path / "mic.wav", [0.5])
     stop = asyncio.Event()

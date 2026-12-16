@@ -21,7 +21,6 @@ import os
 import re
 import sys
 import time
-from dataclasses import fields
 from pathlib import Path
 
 from ears import events, state

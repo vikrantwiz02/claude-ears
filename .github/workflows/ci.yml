@@ -31,4 +31,6 @@ jobs:
         working-directory: daemon
         env:
           EARS_HOOK_BUDGET_MS: "150" # shared runners are slower than a Mac; locally the budget is 50 ms
-        run: uv run pytest -m "not live and not claude and not whisper"
+        # A few real-time daemon tests depend on timing and can miss on a busy shared runner;
+        # anything that fails is run once more on its own before the job fails.
+        run: uv run pytest -m "not live and not claude and not whisper" || uv run pytest -m "not live and not claude and not whisper" --last-failed

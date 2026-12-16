@@ -789,7 +789,7 @@ class Server:
             result = {
                 "protocolVersion": version if isinstance(version, str) else DEFAULT_PROTOCOL,
                 "capabilities": {},
-                "serverInfo": {"name": "ears", "version": "0.2.2"},
+                "serverInfo": {"name": "ears", "version": "0.4.0"},
             }
             if self.active:
                 result["capabilities"]["experimental"] = {"claude/channel": {}}

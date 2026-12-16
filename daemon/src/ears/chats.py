@@ -15,13 +15,16 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from ears import paths
+from ears import paths, questions
 
 MAX_TEXT = 4000  # chars kept per message
 SNIPPET = 300  # chars returned around a match
 CHUNK = 4 * 1024 * 1024  # bytes read from a transcript per step
 NO_HITS = "No earlier chat matches that."
 SKIPPED = -1  # update_index: another indexer is running; nothing was done
+# Bumped when the indexing rules change; an index built under other rules is rebuilt.
+# 2: replies to channel events (a meeting window's own answers) are left out.
+RULES = "2"
 ROLE_LABELS = {"user": "owner", "assistant": "claude"}
 # A user text block that starts with a tag is harness- or tool-injected (bash mode,
 # task notifications, hooks, channel events, content by others ...), except the owner's
@@ -63,6 +66,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, size INTEGER, mtime REAL, offset INTEGER);
 CREATE TABLE IF NOT EXISTS titles (session_id TEXT PRIMARY KEY, title TEXT, custom INTEGER);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS channel_turns (path TEXT PRIMARY KEY);
 CREATE VIRTUAL TABLE IF NOT EXISTS msgs USING fts5(
     text, role UNINDEXED, session_id UNINDEXED, project UNINDEXED, ts UNINDEXED,
     path UNINDEXED, tokenize = "trigram");
@@ -212,6 +216,10 @@ def _index_file(con, path: Path, st, deadline: float | None, exclude=()) -> tupl
         return 0, False
     project_dir = path.parent.name
     added = 0
+    # Whether the newest user turn of this transcript is a channel event, kept between
+    # passes: Claude's replies to it are a meeting window's answers, not the owner's chat.
+    turn = {"channel": offset > 0 and con.execute(
+        "SELECT 1 FROM channel_turns WHERE path = ?", (key,)).fetchone() is not None}
     with open(path, "rb") as f:
         while offset < st.st_size:
             f.seek(offset)
@@ -222,17 +230,33 @@ def _index_file(con, path: Path, st, deadline: float | None, exclude=()) -> tupl
                     break  # an unfinished last line: wait for the rest
                 cut = len(data) - 1  # a giant line: skip it
             for raw in data[:cut + 1].split(b"\n"):
-                added += _index_line(con, raw, key, project_dir, exclude)
+                added += _index_line(con, raw, key, project_dir, exclude, turn)
             offset += cut + 1
             con.execute("INSERT OR REPLACE INTO files (path, size, mtime, offset) VALUES (?,?,?,?)",
                         (key, st.st_size, st.st_mtime, offset))
+            if turn["channel"]:
+                con.execute("INSERT OR IGNORE INTO channel_turns (path) VALUES (?)", (key,))
+            else:
+                con.execute("DELETE FROM channel_turns WHERE path = ?", (key,))
             con.commit()
             if deadline is not None and time.monotonic() >= deadline:
                 break
     return added, True
 
 
-def _index_line(con, raw: bytes, key: str, project_dir: str, exclude=()) -> int:
+def _channel_event(obj: dict) -> bool:
+    """A user record that is a channel event pushed into the chat (not the owner typing)."""
+    if obj.get("type") != "user":
+        return False
+    origin = obj.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") == "channel":
+        return True
+    msg = obj.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    return any(t.lstrip().startswith("<channel") for t in _blocks(content))
+
+
+def _index_line(con, raw: bytes, key: str, project_dir: str, exclude=(), turn=None) -> int:
     if not raw.strip():
         return 0
     try:
@@ -253,10 +277,18 @@ def _index_line(con, raw: bytes, key: str, project_dir: str, exclude=()) -> int:
                 "custom = excluded.custom WHERE excluded.custom >= titles.custom",
                 (sid, redact(title.strip())[:200], custom))
         return 0
+    turn = {} if turn is None else turn
+    if _channel_event(obj):
+        turn["channel"] = True
+        return 0
     got = _message(obj)
     if got is None:
         return 0
     role, text = got
+    if role == "user":
+        turn["channel"] = False  # the owner typed: what follows is their chat again
+    elif turn.get("channel"):
+        return 0
     cwd = obj.get("cwd")
     project = cwd if isinstance(cwd, str) and cwd else project_dir
     if _excluded(exclude, project, project_dir):
@@ -273,17 +305,22 @@ def _drop_paths(con, gone: list[str]) -> None:
     con.executemany("INSERT OR IGNORE INTO gone (path) VALUES (?)", [(g,) for g in gone])
     con.execute("DELETE FROM msgs WHERE path IN (SELECT path FROM gone)")
     con.execute("DELETE FROM files WHERE path IN (SELECT path FROM gone)")
+    con.execute("DELETE FROM channel_turns WHERE path IN (SELECT path FROM gone)")
     con.commit()
 
 
 def _sync_exclude(con, exclude: list[str]) -> None:
-    """A changed exclude list rebuilds the index: excluded rows go, re-included come back."""
+    """A changed exclude list, or an index built under older rules, rebuilds the index:
+    excluded rows go, re-included come back."""
     want = json.dumps(exclude)
     row = con.execute("SELECT value FROM meta WHERE key = 'exclude'").fetchone()
-    if (row[0] if row else "[]") != want:
+    rules = con.execute("SELECT value FROM meta WHERE key = 'rules'").fetchone()
+    if (row[0] if row else "[]") != want or (rules[0] if rules else None) != RULES:
         con.execute("DELETE FROM msgs")
         con.execute("DELETE FROM files")
+        con.execute("DELETE FROM channel_turns")
     con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('exclude', ?)", (want,))
+    con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('rules', ?)", (RULES,))
     con.commit()
 
 
@@ -414,3 +451,198 @@ def format_hits(hits: list[dict]) -> str:
         head = " · ".join(x for x in (h["date"], name, h["title"]) if x)
         lines.append(f"[{head}] {ROLE_LABELS.get(h['role'], h['role'])}: {h['snippet']}")
     return "\n".join(lines)
+
+
+# --- live answers: past-chat lines attached to a meeting question -------------------------
+
+RELATED_MAX = 5  # lines attached for one question
+RELATED_POOL = 50  # best FTS matches looked at before the relevance check
+RELATED_BUDGET = 0.08  # s one lookup may take; it gives up (attaches nothing) after that
+PROJECT_BOOST = 3.0  # bm25 weight of rows whose project is the meeting folder or under it
+MAX_TERMS = 6
+SHORT_QUESTION = 3  # fewer distinctive terms than this: earlier lines help
+
+EN_STOPWORDS = frozenset("""
+a about above after again against all also am an and any are aren't as at be because been
+before being below between both but by can can't cannot could couldn't did didn't do does
+doesn't doing don't down during each few for from further had hadn't has hasn't have haven't
+having he he'd he'll he's her here here's hers herself him himself his how how's i i'd i'll
+i'm i've if in into is isn't it it's its itself let's me more most mustn't my myself no nor
+not of off on once only or other ought our ours ourselves out over own same shan't she she'd
+she'll she's should shouldn't so some such than that that's the their theirs them themselves
+then there there's these they they'd they'll they're they've this those through to too under
+until up very was wasn't we we'd we'll we're we've were weren't what what's when when's where
+where's which while who who's whom why why's will with won't would wouldn't you you'd you'll
+you're you've your yours yourself yourselves
+yeah yes yep yup nope ok okay oh um uh hmm right well just like really actually basically
+maybe probably please thanks thank sure think know mean guess said say says tell told get got
+gets getting go going goes gone went come came coming make made want wanted need needs needed
+let lets see look looks thing things something anything everything nothing stuff kind sort lot
+lots little bit much many still even already now today tomorrow yesterday time way good great
+fine alright guys everyone anyone someone everybody anybody somebody people one two also else
+being able anymore currently hey hi hello claude
+""".split())
+HI_STOPWORDS = (questions.HINDI_EVIDENCE_WORDS | questions.HI_QUESTION_WORDS | questions.HI_VERBS
+                | questions.FILLERS | frozenset("""
+aap aapko aapka aapki humko hamara hamare hamari mai main mein ne par pe liye wala wale wali
+kab tab ab phir fir koi kuch sab log usne isne unhone maine humne tumne apna apni apne
+hum kal aaj parso ji haan na nahi
+हम हमें हमारा तुम आप आपको मैं मुझे कल आज और भी तो कि ने को से में पर का की के यह वह ये वो कर करो
+कोई कुछ सब अभी फिर ही नहीं हाँ जी क्लॉड
+""".split()))
+JA_STOPWORDS = frozenset("何 誰 今 今日 明日 昨日 来週 今週 先週 私 僕 自分 皆さん 方 事 時 感じ "
+                         "大丈夫 本当 全部 一応 多分 クロード".split())
+PRONOUNS = frozenset("""it its that this they them he she him her those these there
+woh wo vo yeh ye usko isko unko inko uska iska unka inka uske iske unke inke
+वह वो यह ये उसको इसको उनको उसका इसका""".split())
+JA_PRONOUNS = ("それ", "これ", "あれ", "その", "この", "あの", "彼", "彼女")
+_KANA_KANJI = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff"
+_TOKEN = re.compile(
+    "(?P<deva>[\u0900-\u0963\u0966-\u097f]+)"
+    "|(?P<kata>[\u30a0-\u30ff]+)"
+    "|(?P<kanji>[\u3400-\u4dbf\u4e00-\u9fff]+)"
+    "|(?P<hira>[\u3040-\u309f]+)"
+    f"|(?P<word>(?:(?![{_KANA_KANJI}])[^\\W_])+(?:['’.\\-](?:(?![{_KANA_KANJI}])[^\\W_])+)*)")
+_YEAR = re.compile(r"(?:19|20)\d\d")
+_SENTENCE_GAP = re.compile(r"[.!?。！？।]")
+
+
+def _tokens(text: str) -> tuple[list[tuple[str, bool]], bool]:
+    """(distinctive terms as (lower-case term, rare), whether a pronoun was seen).
+    Rare terms (names, codes, issue numbers) alone are enough for a match."""
+    out: list[tuple[str, bool]] = []
+    text = text.replace("’", "'")
+    pronoun = any(p in text for p in JA_PRONOUNS)
+    end = 0
+    for m in _TOKEN.finditer(text):
+        initial = end == 0 or bool(_SENTENCE_GAP.search(text, end, m.start()))
+        end = m.end()
+        tok = m.group()
+        if m.group("hira"):
+            continue  # particles and verb endings
+        if m.group("kanji") or m.group("kata"):
+            if len(tok) >= 2 and tok not in JA_STOPWORDS:
+                out.append((tok, bool(m.group("kata")) and len(tok) >= 3))
+            continue
+        low = tok.lower()
+        if low.endswith("'s"):
+            low, tok = low[:-2], tok[:-2]
+        if low in PRONOUNS:
+            pronoun = True
+        if low in EN_STOPWORDS or low in HI_STOPWORDS:
+            continue
+        digit = any(c.isdigit() for c in low)
+        if digit and low.isdigit():
+            if len(low) < 3:
+                continue  # "30", "2": too common to tell anything
+            out.append((low, not _YEAR.fullmatch(low)))
+            continue
+        if len(low) < 3 and not digit:
+            continue
+        name = not initial and tok[:1].isupper()
+        code = len(tok) >= 2 and (tok.isupper() or any(c.isupper() for c in tok[1:]))
+        out.append((low, digit or name or code))
+    return out, pronoun
+
+
+def query_terms(question: str, context=()) -> list[tuple[str, bool]]:
+    """Search terms for a meeting question: its distinctive words (stopwords in English,
+    Roman and Devanagari Hindi and Japanese particles dropped), plus those of the last
+    lines before it when the question is short or leans on a pronoun ("is it done?").
+    Rare terms first, at most MAX_TERMS."""
+    mine, pronoun = _tokens(question or "")
+    extra: list[tuple[str, bool]] = []
+    if len({t for t, _ in mine}) < SHORT_QUESTION or pronoun:
+        for line in list(context)[-2:]:
+            extra += _tokens(line or "")[0]
+    seen: dict[str, bool] = {}
+    for t, r in mine + extra:
+        seen[t] = seen.get(t, False) or r
+    words = list(seen)
+    # "page" also finds "pages" (substring search): keep the shorter one
+    words = [w for w in words if not any(o != w and len(o) >= 3 and w.startswith(o) and
+                                         len(w) - len(o) <= 2 for o in words)]
+    q = {t for t, _ in mine}
+    ordered = ([w for w in words if seen[w] and w in q] + [w for w in words if seen[w] and w not in q]
+               + [w for w in words if not seen[w] and w in q]
+               + [w for w in words if not seen[w] and w not in q])
+    return [(w, seen[w]) for w in ordered[:MAX_TERMS]]
+
+
+def _fts_phrases(term: str) -> list[str]:
+    if len(term) >= 3:
+        return ['"' + term.replace('"', '""') + '"']
+    if term.isascii():  # "d1": the trigram index needs 3 characters, so add the space
+        return [f'" {term}"', f'"{term} "']
+    return []  # 2-character Japanese/Chinese: LIKE
+
+
+def _matched(term: str, low: str) -> bool:
+    """Whether a row (lower-cased) has the term: a Latin term at the start of a word
+    ("review" in "reviewing", not "view" in "review"), and one of 3 characters or fewer
+    as a whole word ("use" is not in "because"); other scripts anywhere."""
+    if not term.isascii():
+        return term in low
+    end = "(?![a-z0-9])" if len(term) <= 3 else ""
+    return re.search(rf"(?<![a-z0-9]){re.escape(term)}{end}", low) is not None
+
+
+def related(question: str, context=(), cwd: str | None = None, exclude=(),
+            limit: int = RELATED_MAX, budget: float = RELATED_BUDGET) -> list[dict]:
+    """Past-chat messages that clearly match a meeting question, best first: bm25, with
+    rows whose project is `cwd` or under it weighted up, newer first on ties. A row needs
+    two distinct terms, or one rare term, else nothing is returned rather than noise.
+    Gives up (returns []) after `budget` seconds or if the index is busy; never raises."""
+    terms = query_terms(question, context)
+    path = index_path()
+    if not terms or not path.exists():
+        return []
+    deadline = time.monotonic() + budget
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=max(0.0, min(0.05, budget)))
+    except sqlite3.Error:
+        return []
+    try:
+        if time.monotonic() >= deadline:
+            return []
+        con.set_progress_handler(lambda: time.monotonic() >= deadline, 200)
+        phrases = [p for t, _ in terms for p in _fts_phrases(t)]
+        short = [t for t, _ in terms if not _fts_phrases(t)]
+        filters, args = [], []
+        for e in _clean_exclude(exclude):
+            filters.append("instr(lower(m.project), lower(?)) = 0 AND instr(lower(m.path), lower(?)) = 0")
+            args += [e, e]
+        # rows of the meeting folder (cwd) or under it weigh more
+        under = "(m.project = ? OR substr(m.project, 1, ?) = ?)"
+        folder = (cwd or "").rstrip("/")
+        uargs = [folder, len(folder) + 1, folder + "/"] if cwd else []
+        if phrases:
+            where = ["msgs MATCH ?"] + filters
+            wargs = [" OR ".join(phrases)] + args
+            order = (f"bm25(msgs) * CASE WHEN {under} THEN {PROJECT_BOOST} ELSE 1.0 END"
+                     if cwd else "bm25(msgs)")
+        else:
+            where = ["(" + " OR ".join(["m.text LIKE ? ESCAPE '\\'"] * len(short)) + ")"] + filters
+            wargs = [_like(t) for t in short] + args
+            order = f"{under} DESC" if cwd else ""
+        order = ", ".join(x for x in (order, "m.ts DESC") if x)
+        sql = ("SELECT m.rowid, m.text, m.role, m.session_id, m.project, m.ts, t.title FROM msgs m "
+               "LEFT JOIN titles t ON t.session_id = m.session_id WHERE " + " AND ".join(where)
+               + f" ORDER BY {order} LIMIT ?")
+        rows = con.execute(sql, [*wargs, *uargs, RELATED_POOL]).fetchall()
+    except sqlite3.Error:  # interrupted at the budget, busy, or a damaged index
+        return []
+    finally:
+        con.close()
+    out = []
+    for rowid, text, role, sid, proj, ts, title in rows:
+        low = text.lower()
+        hit = [(t, r) for t, r in terms if _matched(t, low)]
+        if len(hit) < 2 and not any(r for _, r in hit):
+            continue
+        out.append({"date": ts[:10], "project": proj, "title": title or "", "role": role,
+                    "snippet": _snippet(text, [t for t, _ in hit]), "session_id": sid,
+                    "rowid": rowid})
+        if len(out) >= limit:
+            break
+    return out

@@ -549,3 +549,232 @@ def test_long_message_is_cut_before_redaction():
     t = time.monotonic()
     role, text = chats._message(obj)
     assert time.monotonic() - t < 0.2 and len(text) <= chats.MAX_TEXT
+
+
+# --- 0.2.2: query terms for live answers ---------------------------------------------------
+
+
+def terms(text, context=()):
+    return [t for t, _ in chats.query_terms(text, context)]
+
+
+def rare(text, context=()):
+    return {t for t, r in chats.query_terms(text, context) if r}
+
+
+def test_query_terms_drop_english_stopwords_and_keep_distinctive_words():
+    got = terms("So what is the status of the stripe webhook migration?")
+    assert set(got) == {"status", "stripe", "webhook", "migration"}
+
+
+def test_query_terms_keep_numbers_and_names_as_rare():
+    q = "Can Qin review #1373 before we close D1 and E2E?"
+    got = terms(q)
+    for t in ("qin", "review", "1373", "d1", "e2e", "close"):
+        assert t in got, t
+    assert rare(q) == {"qin", "1373", "d1", "e2e"}
+    assert got.index("1373") < got.index("review")  # rare terms first
+
+
+def test_query_terms_sentence_start_capital_is_not_a_name():
+    assert "deploy" not in rare("Deploy the staging build today?")
+    assert "staging" in terms("Deploy the staging build today?")
+
+
+def test_query_terms_small_numbers_and_years_are_not_rare():
+    got = chats.query_terms("Is the cutoff Dec 30 in 2026, or 2027?")
+    assert ("30", False) not in got and "30" not in [t for t, _ in got]
+    assert not {t for t, r in got if r} & {"2026", "2027"}
+
+
+def test_query_terms_roman_hindi_and_devanagari_stopwords():
+    assert set(terms("kya aap kal tak invoice bhej sakte ho?")) == {"invoice", "bhej"}
+    assert set(terms("क्या हम कल डिप्लॉय कर सकते हैं?")) == {"डिप्लॉय"}
+
+
+def test_query_terms_japanese_particles_dropped():
+    got = terms("新しいリリースの予算はいつですか？")
+    assert set(got) == {"リリース", "予算"}  # hiragana runs (particles, endings) dropped
+    assert rare("新しいリリースの予算はいつですか？") == {"リリース"}
+
+
+def test_query_terms_plural_duplicates_collapse():
+    assert terms("pages and page layout?").count("page") == 1
+    assert "pages" not in terms("pages and page layout?")
+
+
+def test_query_terms_use_context_only_when_short_or_pronoun_heavy():
+    ctx = ["We moved the Nimbus dashboard to the new cluster."]
+    assert "nimbus" in terms("Is it done?", ctx)
+    long_q = "Has the billing invoice export for enterprise customers shipped yet?"
+    assert "nimbus" not in terms(long_q, ctx)
+    assert "nimbus" in terms("When will that billing export ship?", ctx)  # pronoun
+
+
+def test_query_terms_are_capped():
+    q = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima?"
+    assert len(terms(q)) == chats.MAX_TERMS
+
+
+def test_query_terms_empty():
+    assert chats.query_terms("") == [] and chats.query_terms("is it ok?") == []
+
+
+# --- 0.2.2: related(), the retrieval attached to live-answer events ------------------------
+
+
+MEET = "/Users/someone/Documents/acme"
+
+
+def related_index(projects, rows):
+    """rows: (text, cwd, ts) per message; each in its own session."""
+    for i, (text, cwd, ts) in enumerate(rows):
+        write(projects / f"-p{i}" / f"s{i}.jsonl", [rec("user", text, session=f"s{i}", ts=ts, cwd=cwd)])
+    chats.update_index(projects, days=90, now=NOW)
+
+
+def test_related_needs_two_terms_or_one_rare(projects):
+    related_index(projects, [
+        ("the webhook retries are flaky", "/x/a", "2026-12-01T00:00:00Z"),
+        ("webhook migration plan for stripe", "/x/a", "2026-12-02T00:00:00Z"),
+        ("issue 1373 is the onboarding bug", "/x/a", "2026-12-03T00:00:00Z"),
+    ])
+    snips = [h["snippet"] for h in chats.related("How is the webhook migration going?")]
+    assert snips == ["webhook migration plan for stripe"]  # one ordinary term is not enough
+    snips = [h["snippet"] for h in chats.related("Who is reviewing #1373 today?")]
+    assert snips == ["issue 1373 is the onboarding bug"]  # one rare term is
+    assert chats.related("What about the weather?") == []
+
+
+FILLER = [(f"unrelated note number {i} about lunch", "/x/f", "2026-11-01T00:00:00Z")
+          for i in range(10)]
+
+
+def test_related_boosts_rows_under_the_meeting_folder(projects):
+    related_index(projects, FILLER + [
+        ("stripe webhook migration is done", "/x/elsewhere", "2026-12-05T00:00:00Z"),
+        ("the stripe webhook migration is done now for the backend team", MEET + "/backend",
+         "2026-12-01T00:00:00Z"),
+        ("the stripe webhook migration is done now for the sibling team", MEET + "-old",
+         "2026-12-06T00:00:00Z"),
+    ])
+    hits = chats.related("Is the stripe webhook migration done?", cwd=MEET)
+    assert hits[0]["project"] == MEET + "/backend"
+    assert [h["project"] for h in hits[1:]] == ["/x/elsewhere", MEET + "-old"]
+    no_cwd = chats.related("Is the stripe webhook migration done?")
+    assert no_cwd[0]["project"] == "/x/elsewhere"
+
+
+def test_related_newer_first_on_ties(projects):
+    related_index(projects, [(f"kiwi deploy step", "/x/a", f"2026-12-0{i}T00:00:00Z")
+                             for i in range(1, 8)])
+    hits = chats.related("When is the kiwi deploy?")
+    assert [h["date"] for h in hits] == ["2026-12-07", "2026-12-06", "2026-12-05",
+                                         "2026-12-04", "2026-12-03"]
+    assert len(hits) == chats.RELATED_MAX
+
+
+def test_related_short_digit_terms_match_whole_words(projects):
+    related_index(projects, [
+        ("D1 needs the domain switch", "/x/a", "2026-12-01T00:00:00Z"),
+        ("we bumped D10 and D12", "/x/a", "2026-12-02T00:00:00Z"),
+    ])
+    assert [h["snippet"] for h in chats.related("Where are we on D1?")] == \
+        ["D1 needs the domain switch"]
+
+
+def test_related_short_cjk_uses_like(projects):
+    related_index(projects, [("来期の予算について相談", "/x/a", "2026-12-01T00:00:00Z"),
+                             ("予算と会議の件", "/x/a", "2026-12-02T00:00:00Z")])
+    assert [h["snippet"] for h in chats.related("予算と会議はどうですか？")] == ["予算と会議の件"]
+
+
+def test_related_respects_exclude_and_missing_index(projects, ears_home):
+    assert chats.related("Who reviews #1373?") == []
+    related_index(projects, [("issue 1373 is the onboarding bug", "/x/client-a", "2026-12-03T00:00:00Z")])
+    assert chats.related("Who reviews #1373?", exclude=["client-a"]) == []
+    assert len(chats.related("Who reviews #1373?")) == 1
+
+
+def test_related_gives_up_at_the_budget(projects, monkeypatch):
+    related_index(projects, [("issue 1373 is the onboarding bug", "/x/a", "2026-12-03T00:00:00Z")])
+    assert chats.related("Who reviews #1373?", budget=0.0) == []
+
+
+def test_related_does_not_wait_for_a_writer(projects, ears_home):
+    related_index(projects, [("issue 1373 is the onboarding bug", "/x/a", "2026-12-03T00:00:00Z")])
+    con = sqlite3.connect(chats.index_path())
+    con.execute("BEGIN EXCLUSIVE")
+    try:
+        t = time.monotonic()
+        assert chats.related("Who reviews #1373?") == []
+        assert time.monotonic() - t < 0.2
+    finally:
+        con.rollback()
+        con.close()
+
+
+def test_related_hits_have_rowids_and_format_like_search(projects):
+    related_index(projects, [("issue 1373 is the onboarding bug", "/x/a", "2026-12-03T00:00:00Z")])
+    (h,) = chats.related("Who reviews #1373?")
+    assert isinstance(h["rowid"], int)
+    assert chats.format_hits([h]) == "[2026-12-03 · a] owner: issue 1373 is the onboarding bug"
+
+
+# --- 0.2.2: replies to channel events (a meeting window's own answers) are not indexed -------
+
+
+def channel_event(session="s1", ts="2026-12-10T10:00:00.000Z"):
+    return {"type": "user", "sessionId": session, "timestamp": ts, "isMeta": True,
+            "origin": {"kind": "channel"}, "cwd": CWD,
+            "message": {"role": "user",
+                        "content": '<channel source="ears" kind="question">Asked: x</channel>'}}
+
+
+def say(text):
+    return rec("assistant", [{"type": "text", "text": text}])
+
+
+def test_replies_to_channel_events_are_not_indexed(projects):
+    f = projects / "-Users-someone-Documents-shop-app" / "m.jsonl"
+    write(f, [rec("user", "owner asks about falcon"), say("falcon answer kept"),
+              channel_event(), say("guessed reply about heron"),
+              rec("user", [{"type": "tool_result", "tool_use_id": "t", "content": "x"}]),
+              say("more guessing about heron")])
+    chats.update_index(projects, days=90, now=NOW)
+    assert texts("falcon") and texts("heron") == []
+    # the flag survives across incremental passes; the owner typing ends it
+    write(f, [say("still the event reply about heron")])
+    chats.update_index(projects, days=90, now=NOW)
+    assert texts("heron") == []
+    write(f, [rec("user", "owner types about osprey"), say("osprey reply kept")])
+    chats.update_index(projects, days=90, now=NOW)
+    assert sorted(texts("osprey")) == ["osprey reply kept", "owner types about osprey"]
+
+
+def test_old_index_is_rebuilt_once_for_the_new_rules(projects):
+    f = projects / "p" / "m.jsonl"
+    write(f, [channel_event(), say("old guessed reply about heron")])
+    con = chats._connect()
+    con.execute("INSERT INTO msgs (text, role, session_id, project, ts, path) VALUES "
+                "('old guessed reply about heron', 'assistant', 's1', ?, '', ?)", (CWD, str(f)))
+    st = f.stat()
+    con.execute("INSERT INTO files VALUES (?,?,?,?)", (str(f), st.st_size, st.st_mtime, st.st_size))
+    con.commit()
+    con.close()
+    assert texts("heron")
+    chats.update_index(projects, days=90, now=NOW)
+    assert texts("heron") == []
+
+
+def test_related_counts_latin_terms_only_at_word_starts(projects):
+    related_index(projects, [
+        ("because we reviewed the preview", "/x/a", "2026-12-01T00:00:00Z"),
+        ("use the review checklist", "/x/a", "2026-12-02T00:00:00Z"),
+    ])
+    assert [h["snippet"] for h in chats.related("Can we use view review?")] == \
+        ["use the review checklist"]
+
+
+def test_wake_word_is_not_a_term():
+    assert "claude" not in terms("Claude, what did we decide about the pricing tiers?")

@@ -49,6 +49,10 @@ ERROR_REPEAT = 60.0  # s before the same error text is sent again
 REQUEST_WAIT = 20.0  # s an ask/variant may wait for the meeting window before it has failed
 MISSING_SAY = "No answer came back from the meeting window."
 QUEUE_MAX = 2000  # events held for a slow SSE client before it is dropped
+RETRY_AFTER = 30.0  # s before a failed translation / to-do check is tried again
+LOCK_WAIT = 3.0  # s a new instance waits for one that is still shutting down
+SOCKET_TIMEOUT = 30.0  # s a client may stall a request
+_settings_lock = threading.Lock()  # /settings is load -> apply -> save
 WANTS = requests.WANTS
 SETTINGS_KEYS = ("live_answers", "answer_length", "answer_language", "effort", "project_folder",
                  "past_chats", "past_meetings", "github", "names", "hide_from_sharing",
@@ -124,6 +128,8 @@ class Hub:
                     except queue.Empty:
                         pass
                     q.put_nowait(None)
+            if not self.clients:
+                self.idle_since = self.clock()
 
     def idle_for(self) -> float:
         with self.lock:
@@ -163,6 +169,7 @@ class Tracker:
         self.todos: list[dict] = []
         self.todo_seen: set[str] = set()
         self.judged: dict[str, str] = {}  # line id -> text already checked for brief/nudge
+        self.nudged: set[str] = set()  # brief point keys already nudged in this meeting
         self.published: dict[str, str] = {}  # eid -> answer state sent
         self.tailer = None
         self.talk: dict = {}
@@ -202,6 +209,7 @@ class Tracker:
             if sess != self.session:
                 self._reset(sess)
                 self.was_recording = False
+                self._fresh_brief(s)
             for line in self._read_lines():
                 self.api.hub.publish("line", self.line_obj(line))
                 self._judge(line)
@@ -272,8 +280,23 @@ class Tracker:
                 self._save_brief()
                 self.api.hub.publish("brief", brief)
         elif line.speaker.startswith("Others") and open_points and helpers.wrap_up(line.text):
-            p = open_points[0]
-            self.api.hub.publish("nudge", {"text": p["text"], "key": p["key"]})
+            p = next((p for p in open_points if p["key"] not in self.nudged), None)
+            if p is not None:  # each point once per meeting
+                self.nudged.add(p["key"])
+                self.api.hub.publish("nudge", {"text": p["text"], "key": p["key"]})
+
+    def _fresh_brief(self, s: state.State | None) -> None:
+        """A brief built before this meeting started: its coverage starts over."""
+        b = self.brief
+        if not b or s is None or not any(p.get("covered") for p in b["points"]):
+            return
+        built = b.get("built_at") if isinstance(b.get("built_at"), (int, float)) else 0.0
+        if built >= s.started_at:
+            return
+        for p in b["points"]:
+            p["covered"] = False
+        self._save_brief()
+        self.api.hub.publish("brief", b)
 
     def issue(self, row: dict, session: Path) -> None:
         """An ask/variant this API wrote: if no meeting window takes it up within
@@ -484,7 +507,15 @@ class Tracker:
         session = self.session
 
         def run():
-            got = helpers.translate(batch, self.api.runner)
+            try:
+                got = helpers.translate(batch, self.api.runner)
+            except Exception:
+                with self.lock:  # tried again after a while, not never
+                    for b in batch:
+                        if self.tr_tried.get(b["id"]) == b["text"]:
+                            del self.tr_tried[b["id"]]
+                    self.next_translate = time.monotonic() + self.api.retry_after
+                raise
             with self.lock:
                 if self.session != session:
                     return
@@ -515,7 +546,14 @@ class Tracker:
         session = self.session
 
         def run():
-            got = helpers.extract_todos(new, known, self.api.runner)
+            try:
+                got = helpers.extract_todos(new, known, self.api.runner)
+            except Exception:
+                with self.lock:  # tried again after a while, not never
+                    if self.session == session:
+                        self.todo_seen.difference_update(l["id"] for l in new)
+                    self.next_todo = time.monotonic() + self.api.retry_after
+                raise
             with self.lock:
                 if self.session != session or not got:
                     return
@@ -689,6 +727,7 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "ears"
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    timeout = SOCKET_TIMEOUT  # a stalled client does not hold a thread forever
 
     @property
     def api(self) -> "Api":
@@ -752,6 +791,8 @@ class _Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         try:
             self._check()
+            if self.headers.get("Transfer-Encoding") is not None:
+                raise ApiError(411, "Send the body with a Content-Length.")
             routes = self.api.routes
             if (method, path) not in routes:
                 if any(p == path for _, p in routes):
@@ -764,9 +805,12 @@ class _Handler(BaseHTTPRequestHandler):
             out = routes[(method, path)](body)
             self._reply(200, {"ok": True, **(out or {})})
         except ApiError as e:
-            if e.status == 413:
-                self.close_connection = True
-            self._reply(e.status, {"ok": False, "error": e.message})
+            # the body may not have been read: never parse what is left as a request
+            self.close_connection = True
+            try:
+                self._reply(e.status, {"ok": False, "error": e.message})
+            except OSError:
+                pass
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
@@ -815,7 +859,7 @@ class Api:
                  projects: Path | None = None, poll: float = 0.5, translate_every: float = 3.0,
                  todo_every: float = 60.0, talk_every: float = 2.0, idle: float = 60.0,
                  heartbeat: float = 15.0, request_wait: float = REQUEST_WAIT,
-                 run_cmd=helpers.run_cmd):
+                 run_cmd=helpers.run_cmd, retry_after: float = RETRY_AFTER):
         self.deps = deps or cli.Deps()
         self.runner = runner
         self.run_cmd = run_cmd  # the brief's fixed git/gh commands
@@ -827,6 +871,7 @@ class Api:
         self.idle = idle
         self.heartbeat = heartbeat
         self.request_wait = request_wait
+        self.retry_after = retry_after
         self.token = secrets.token_urlsafe(32)
         self.hub = Hub()
         self.stopping = threading.Event()
@@ -859,11 +904,16 @@ class Api:
     def start(self) -> None:
         home = paths.home()
         lock = open(home / LOCK_FILE, "a")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            lock.close()
-            raise AlreadyRunning() from None
+        deadline = time.monotonic() + LOCK_WAIT  # an old instance may be shutting down
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    lock.close()
+                    raise AlreadyRunning() from None
+                time.sleep(0.1)
         self._lock_file = lock
         self.server = _Server(("127.0.0.1", 0), _Handler)
         self.server.api = self  # type: ignore[attr-defined]
@@ -903,18 +953,18 @@ class Api:
             self.server.server_close()
         if self.pool is not None:
             self.pool.shutdown(wait=False, cancel_futures=True)
-        path = paths.home() / API_FILE
-        try:
-            if json.loads(path.read_text()).get("pid") == os.getpid():
-                path.unlink()
-        except (OSError, ValueError):
-            pass
-        if self._lock_file is not None:
+        if self._lock_file is not None:  # let a waiting new instance in first
             try:
                 fcntl.flock(self._lock_file, fcntl.LOCK_UN)
             finally:
                 self._lock_file.close()
                 self._lock_file = None
+        path = paths.home() / API_FILE
+        try:  # only ours: a new instance may have written its own already
+            if json.loads(path.read_text()).get("pid") == os.getpid():
+                path.unlink()
+        except (OSError, ValueError):
+            pass
         self.stopped.set()
 
     # --- routes ---------------------------------------------------------------------------
@@ -1028,6 +1078,10 @@ class Api:
         return {}
 
     def r_settings(self, b: dict) -> dict:
+        with _settings_lock:
+            return self._settings(b)
+
+    def _settings(self, b: dict) -> dict:
         old = config.load()
         new = apply_settings(old, b)
         config.save(new)

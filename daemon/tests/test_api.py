@@ -67,7 +67,8 @@ class Server:
         self.projects.mkdir(exist_ok=True)
         self.cmds = []
         opts = dict(poll=0.05, translate_every=0.1, todo_every=0.2, talk_every=0.1, idle=30.0,
-                    heartbeat=0.3, run_cmd=lambda argv, cwd, timeout: self.cmds.append(argv) or "")
+                    heartbeat=0.3, retry_after=0.2,
+                    run_cmd=lambda argv, cwd, timeout: self.cmds.append(argv) or "")
         opts.update(kw)
         self.api = api.Api(deps=deps, runner=self.runner, projects=self.projects, **opts)
         self.api.start()
@@ -617,3 +618,171 @@ def test_cli_has_an_api_command():
 
     args = cli.build_parser().parse_args(["api"])
     assert cli.COMMANDS[args.cmd] is cli.cmd_api
+
+
+# --- fix round 1: minors ----------------------------------------------------------------------
+
+
+def test_hub_dropping_the_last_slow_client_restarts_the_idle_clock(monkeypatch):
+    # review M4
+    monkeypatch.setattr(api, "QUEUE_MAX", 1)
+    t = [0.0]
+    hub = api.Hub(clock=lambda: t[0])
+    hub.add()
+    t[0] = 500.0
+    hub.publish("status", {})
+    hub.publish("status", {})  # the client's queue is full: it is dropped
+    assert hub.clients == set()
+    assert hub.idle_for() == 0.0
+
+
+def _raw(srv, data: bytes) -> bytes:
+    import socket
+
+    with socket.create_connection(("127.0.0.1", srv.info["port"]), timeout=5) as c:
+        c.sendall(data)
+        out = b""
+        while True:
+            chunk = c.recv(65536)
+            if not chunk:
+                return out  # the server closed the connection
+            out += chunk
+
+
+def test_chunked_bodies_are_refused_and_the_connection_closed(srv):
+    # review M5: a chunked body is never taken for an empty one
+    auth = srv.headers["Authorization"]
+    port = srv.info["port"]
+    req = (f"POST /start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {auth}\r\n"
+           "Transfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n"
+           '11\r\n{"mode": "mic"}  \r\n0\r\n\r\n').encode()
+    out = _raw(srv, req)
+    assert out.startswith(b"HTTP/1.1 411") and out.count(b"HTTP/1.1") == 1
+
+
+def test_errors_before_the_body_is_read_close_the_connection(srv):
+    port = srv.info["port"]
+    body = b'{"text": "hi"}'
+    req = (f"POST /ask HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {len(body)}\r\n\r\n"
+           ).encode() + body
+    out = _raw(srv, req)  # returns only once the server closes
+    assert out.startswith(b"HTTP/1.1 401") and out.count(b"HTTP/1.1") == 1
+
+
+def test_concurrent_settings_updates_are_all_kept(srv):
+    # review M6
+    changes = [{"answer_length": "detailed"}, {"answer_language": "ja"}, {"effort": "deepest"},
+               {"past_chats": False}, {"past_meetings": False}, {"github": False},
+               {"hide_from_sharing": False}, {"cloud_speech_only": True}, {"mic_local": True}]
+    for _ in range(3):
+        threads = [threading.Thread(target=lambda b=b: srv.post("/settings", b)) for b in changes]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        s = srv.get("/state").json()["settings"]
+        for b in changes:
+            (k, v), = b.items()
+            assert s[k] == v, k
+        srv.post("/settings", {"answer_length": "short", "answer_language": "same",
+                               "effort": "balanced", "past_chats": True, "past_meetings": True,
+                               "github": True, "hide_from_sharing": True,
+                               "cloud_speech_only": False, "mic_local": False})
+
+
+def test_a_failed_translation_is_tried_again(srv, sess):
+    # review M7: one failure (not signed in yet, a timeout) does not lose those lines
+    calls = []
+
+    def reply(call):
+        calls.append(call)
+        if len(calls) == 1:
+            raise helpers.HelperError("Claude took too long to reply.")
+        return '["I will come tomorrow"]'
+
+    srv.runner.replies["Translate"] = reply
+    ev = Events(srv)
+    try:
+        add_line(sess, "s-1", "कल आऊँगा", lang="hi")
+        line = ev.next("line", lambda d: d["id"] == "s-1" and d["tr"])
+        assert line["tr"] == "I will come tomorrow"
+    finally:
+        ev.close()
+
+
+def test_a_failed_todo_check_is_tried_again(srv, sess):
+    calls = []
+
+    def reply(call):
+        calls.append(call)
+        if len(calls) == 1:
+            raise helpers.HelperError("Claude took too long to reply.")
+        return json.dumps([{"text": "Review PR #1373", "owner": "You", "due": None,
+                            "line_id": "s-1"}])
+
+    srv.runner.replies["NEW commitments"] = reply
+    ev = Events(srv)
+    try:
+        add_line(sess, "s-1", "Can you review #1373?", start=27.0)
+        assert ev.next("todo")["text"] == "Review PR #1373"
+    finally:
+        ev.close()
+
+
+def _brief(srv, tmp_path, points):
+    proj = tmp_path / "proj"
+    proj.mkdir(exist_ok=True)
+    srv.post("/settings", {"project_folder": str(proj)})
+    srv.runner.replies["Prepare the user"] = json.dumps(
+        {"title": "Standup", "points": points, "open_work": []})
+
+
+def test_a_nudge_is_sent_once_per_point_per_meeting(srv, sess, tmp_path):
+    # review M9
+    _brief(srv, tmp_path, [{"key": "161", "text": "#161 is blocked on staging access",
+                            "source": "GitHub"}])
+    ev = Events(srv)
+    try:
+        srv.post("/brief", {})
+        ev.next("brief")
+        add_line(sess, "s-1", "Anything else before we wrap up?", start=36.0)
+        ev.next("nudge")
+        add_line(sess, "s-2", "Anything else?", start=40.0)
+        with pytest.raises(AssertionError):
+            ev.next("nudge", timeout=0.8)
+    finally:
+        ev.close()
+
+
+def test_brief_coverage_starts_fresh_in_the_next_meeting(srv, sess, tmp_path, ears_home):
+    _brief(srv, tmp_path, [{"key": "161", "text": "#161 is blocked on staging access",
+                            "source": "GitHub"}])
+    ev = Events(srv)
+    try:
+        srv.post("/brief", {})
+        ev.next("brief")
+        add_line(sess, "m-1", "#161 is still blocked on staging access.", speaker="You")
+        ev.next("brief", lambda d: d["points"][0]["covered"])
+    finally:
+        ev.close()
+    nxt = ears_home / "sessions" / "2026-12-16-1800"
+    nxt.mkdir(parents=True)
+    state.write(state.State(pid=os.getpid(), session=str(nxt), started_at=time.time() + 1,
+                            features=["pause"]))
+    time.sleep(0.4)
+    assert srv.get("/state").json()["brief"]["points"][0]["covered"] is False
+
+
+def test_a_new_instance_waits_briefly_for_the_old_one_to_let_go(tmp_path, root, ears_home):
+    # review M12: started while the previous instance is still shutting down
+    import fcntl
+
+    lock = open(ears_home / api.LOCK_FILE, "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    threading.Timer(0.3, lambda: (fcntl.flock(lock, fcntl.LOCK_UN), lock.close())).start()
+    other = api.Api(deps=make_deps(root), runner=FakeRunner(), projects=tmp_path)
+    try:
+        other.start()
+        assert json.loads((ears_home / api.API_FILE).read_text())["pid"] == os.getpid()
+    finally:
+        other.shutdown()

@@ -35,16 +35,30 @@ def fake_keyring():
     keyring.set_keyring(old)
 
 
+def _headless_claude(args) -> bool:
+    """A `claude -p ...` helper call (a process merely named claude, like the fake
+    meeting-window parent in the channel tests, still runs)."""
+    argv = args.split() if isinstance(args, str) else [str(a) for a in args]
+    for i, tok in enumerate(argv):
+        if os.path.basename(tok.strip("'\"")) == "claude" and "-p" in argv[i + 1:]:
+            return True
+    return False
+
+
 @pytest.fixture(autouse=True)
-def refuse_real_tools(monkeypatch):
-    """Refuse osascript, brew, security, swiftc and uv by executable name."""
+def refuse_real_tools(monkeypatch, request):
+    """Refuse osascript, brew, security, swiftc and uv by executable name, and headless
+    `claude -p` calls (tests marked `claude` may call it)."""
     real_init = subprocess.Popen.__init__
+    allow_claude = request.node.get_closest_marker("claude") is not None
 
     def guarded(self, args, *a, **kw):
         first = args if isinstance(args, str) else (list(args) or [""])[0]
         name = os.path.basename(str(first).split()[0]) if str(first).split() else ""
         if name in BANNED_EXECUTABLES:
             raise RuntimeError(f"test tried to run real {name!r}; inject a fake instead")
+        if not allow_claude and _headless_claude(args):
+            raise RuntimeError("test tried to run real 'claude -p'; inject a fake runner instead")
         real_init(self, args, *a, **kw)
 
     monkeypatch.setattr(subprocess.Popen, "__init__", guarded)

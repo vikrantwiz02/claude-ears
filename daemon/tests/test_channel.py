@@ -615,7 +615,7 @@ def test_normal_window_gets_an_inert_server(ears_home, monkeypatch):
     assert srv.serve() == 0
     init, ping, listed, call = sent(out)
     assert init["result"] == {"protocolVersion": "2025-06-18", "capabilities": {},
-                              "serverInfo": {"name": "ears", "version": "0.1.0"}}
+                              "serverInfo": {"name": "ears", "version": "0.2.1"}}
     assert ping["result"] == {} and listed["result"] == {"tools": []} and "error" in call
     assert srv.thread is None and srv.indexer is None
     assert not (ears_home / "channel.json").exists()
@@ -651,7 +651,7 @@ def test_shim_without_venv_answers_as_an_idle_server(tmp_path):
     assert code == 0
     assert init == {"jsonrpc": "2.0", "id": 1, "result": {
         "protocolVersion": "2025-11-25", "capabilities": {},
-        "serverInfo": {"name": "ears", "version": "0.1.0"}}}
+        "serverInfo": {"name": "ears", "version": "0.2.1"}}}
     assert ping == {"jsonrpc": "2.0", "id": "b", "result": {}}
     assert listed["result"] == {"tools": []}
     assert unknown["id"] == 4 and unknown["error"]["code"] == -32601

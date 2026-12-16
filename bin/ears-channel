@@ -21,7 +21,7 @@ idle() {
             "") ;;  # a response to something we never sent
             initialize)
                 ver="$(printf '%s' "$line" | sed -E -n 's/.*"protocolVersion"[[:space:]]*:[[:space:]]*"([0-9A-Za-z.-]*)".*/\1/p')"
-                printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"%s","capabilities":{},"serverInfo":{"name":"ears","version":"0.1.0"}}}\n' \
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"%s","capabilities":{},"serverInfo":{"name":"ears","version":"0.2.1"}}}\n' \
                     "$id" "${ver:-2025-06-18}" ;;
             ping) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
             tools/list) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id" ;;

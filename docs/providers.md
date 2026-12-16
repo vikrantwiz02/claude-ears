@@ -25,7 +25,30 @@ Module: `daemon/src/ears/providers/elevenlabs.py`, class `ElevenLabsLive`, `name
 | Speaker labels in streaming | `diarize=true`, **Scribe v3 Live only**. Each committed segment is followed by a separate `diarized_transcript` (`segment_index`, `text`, `words[{text, speaker_id}]`); ids look like `speaker_0`, or `null` while unresolved; `speakers_merged` relabels earlier ids | https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/diarization |
 | Free trial | Free plan: $0/month, 10,000 credits. The API pricing page lists **2.5 hours of realtime transcription** (and 4.5 hours batch Scribe) in the Free tier. It does not say whether a card is required | https://elevenlabs.io/pricing/api ; https://elevenlabs.io/pricing |
 | Metering | Realtime is billed on every second of audio sent, silence included | https://elevenlabs.io/docs/overview/capabilities/speech-to-text |
+| Idle connections | "the server closes the connection after 15 seconds without any client messages" and "This server limit is not configurable". `keepalive_interval_ms` (500-10000, off by default) only makes the server send empty `partial_transcript` messages during silence; "Keepalives are not a free-running ping: you must keep streaming audio (silence frames are fine)". So there is no keepalive that costs nothing: every audio frame is billed. Error `insufficient_audio_activity`: "You haven't sent enough audio activity to maintain the connection" | https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/transcripts-and-commit-strategies (read 2026-12-16); https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/event-reference ; https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime |
+| Billing of filtered audio | "Filtering doesn't change billing: all audio you stream is billed, including audio the filter ignores" | https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/transcripts-and-commit-strategies |
 | Paid price (for reference) | Scribe v2 Realtime $0.22 per hour | https://elevenlabs.io/pricing/api ; https://elevenlabs.io/realtime-speech-to-text-api |
+
+### Speech-only sending (0.2.1)
+
+Because every second sent is billed, the daemon sends a cloud engine only what a
+local speech gate passes (`ears.vad.SpeechGate`, Silero VAD in 32 ms windows):
+speech, 0.5 s of pre-roll before it and a 2.0 s hangover after it (longer than the
+1.5 s of silence after which the `vad` commit strategy commits, so each utterance
+is committed while audio still flows). Config `cloud_speech_only` (default true).
+
+- Time base: word times count only audio received on the connection. The client
+  records, per connection, where each run of sent audio starts in session time
+  (`TimeMap`) and maps every word's start and end through it.
+- Idle sockets: with no free keepalive, the client lets the server close an idle
+  socket. A socket that ends (clean close, drop, or `insufficient_audio_activity`)
+  at least 5 s after the client last sent audio, with no uncommitted partial text,
+  is treated as normal; the next audio opens a new socket (same options). Any
+  other end is still a `network` error. Speaker ids of later connections get a
+  suffix (`speaker_0@2`), so the daemon numbers them as new speakers.
+- Not checked live yet: the exact close code or message the server uses for the
+  15 s timeout, and whether it sends `insufficient_audio_activity` first. The
+  client accepts either.
 
 ### Free trial in minutes (for Task 9's credit defaults)
 

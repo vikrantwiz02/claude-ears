@@ -1,6 +1,6 @@
 {
   "name": "ears",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Gives Claude Code a live, speaker-labelled transcript of your meetings (mic and system audio) in English, Hindi and Japanese.",
   "author": {
     "name": "Vikrant Kumar"

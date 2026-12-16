@@ -22,6 +22,30 @@ DEDUPE_WINDOW = 10.0  # s: the same request again this soon is a repeat
 READ_MAX = 256 * 1024
 WANTS = ("detail", "shorter", "ja", "hi", "en")
 KINDS = ("ask", "variant")
+# why a request was not sent: logged with the request's eid in the recording's
+# channel_events.jsonl, so the app's waiting answer ends with this text
+DROP_STALE = "Not sent: it waited too long to go out."
+DROP_REPEAT = "Not sent: the same question was asked a few seconds ago."
+DROP_BUSY = "Not sent: too many requests at once."
+DROP_STOPPED = "Not sent: the recording has stopped."
+DROP_UNKNOWN = "Not sent: the earlier answer was not found."
+DROP_UNCLAIMED = "Not sent: the meeting window did not pick it up."
+
+
+def drop_record(row: dict, reason: str, now: float, orig: dict | None = None) -> dict:
+    """The channel_events.jsonl record of a request that was not sent."""
+    rec = {"eid": row["eid"], "ts": now, "kind": row.get("kind"), "speaker": "You", "t": 0.0,
+           "at": "00:00:00", "lang": "", "questions": [], "text": row.get("text"),
+           "dropped": reason}
+    if row.get("kind") == "variant":
+        rec["variant_of"], rec["want"] = row.get("of"), row.get("want")
+        if isinstance(orig, dict):
+            rec["questions"] = [q for q in orig.get("questions") or [] if isinstance(q, dict)]
+            rec["text"] = orig.get("text") if isinstance(orig.get("text"), str) else None
+            for k in ("speaker", "t", "at", "lang"):
+                if k in orig:
+                    rec[k] = orig[k]
+    return rec
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
 

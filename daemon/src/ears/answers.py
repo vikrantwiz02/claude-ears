@@ -9,7 +9,9 @@ reply that follows the event and appends it to `<session>/answers.jsonl`.
 
 A reply without a usable block falls back to its first 💬 line (confidence "unsure",
 no sources) once it has settled or the next turn starts; a block that shows up later
-still replaces that. An event nobody answers is recorded as "missing" after GIVE_UP s.
+still replaces that. An event nobody answers is recorded as "missing" after GIVE_UP s. An
+ask or variant that was never sent (the channel or the API logs it with a `dropped`
+reason) is recorded as "dropped" with that reason as its text.
 answers.jsonl rows carry a `rev`; readers keep the newest per eid. Standard library
 only. Transcript text is untrusted: it is parsed as data and never acted on.
 """
@@ -39,11 +41,13 @@ DETAIL_MAX = 400
 SOURCES_MAX = 6
 CONFIDENCE = ("high", "medium", "unsure")
 SOURCE_KINDS = ("meeting", "chat", "repo", "github", "brief", "general", "none")
-DONE = "ok"  # statuses: ok (from a block), fallback, missing
+DONE = "ok"  # statuses: ok (from a block), fallback, missing, dropped
+DROPPED = "dropped"  # an ask or variant the channel (or the API) did not send
 
 _BLOCK = re.compile(r"<ears-answer>\s*(.*?)\s*</ears-answer>", re.DOTALL)
 _EVENT_EID = re.compile(r"""<channel\s[^>]*\beid=["']([0-9a-f]{16})["']""")
 _EARS_TAG = re.compile(r"""<channel\s[^>]*\bsource=["'][^"']*\bears\b""")
+_TAG = re.compile(r"^[ \t]*<channel\s[^>]*>", re.MULTILINE)  # a tag that starts a line
 _FENCE = re.compile(r"^`{3,}[a-z]*\s*|\s*`{3,}$")
 _BULLET = re.compile(r"^\s*💬\s*")
 
@@ -56,9 +60,14 @@ def new_eid() -> str:
 
 
 def _append(path: Path, rec: dict) -> None:
-    data = json.dumps(rec, ensure_ascii=False) + "\n"
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(data)
+    """One row, written with a single O_APPEND write (a crash never leaves half a row
+    glued to the next one)."""
+    data = (json.dumps(rec, ensure_ascii=False) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
 
 
 def _rows(path: Path) -> list[dict]:
@@ -186,21 +195,35 @@ def _texts(content) -> list[str]:
     return []
 
 
-def _event_eid(obj: dict) -> str | None:
-    """The eid of an ears channel event (a user record), else None."""
+def _event_eids(obj: dict) -> list[str]:
+    """Every ears channel event eid in a user record (Claude Code may deliver several
+    queued notifications as one record), in order."""
     msg = obj.get("message")
     texts = _texts(msg.get("content")) if isinstance(msg, dict) else []
     origin = obj.get("origin")
     ears_origin = (isinstance(origin, dict) and origin.get("kind") == "channel"
                    and re.search(r"\bears\b", str(origin.get("server") or "")) is not None)
+    out: list[str] = []
     for t in texts:
-        t = t.lstrip()
-        if not (ears_origin or _EARS_TAG.match(t)):
+        if not (ears_origin or _EARS_TAG.match(t.lstrip())):
             continue
-        m = _EVENT_EID.match(t)
-        if m:
-            return m.group(1)
-    return None
+        for tag in _TAG.finditer(t):
+            head = tag.group().lstrip()
+            if not (ears_origin or _EARS_TAG.match(head)):
+                continue
+            m = _EVENT_EID.match(head)
+            if m and m.group(1) not in out:
+                out.append(m.group(1))
+    return out
+
+
+def _tool_results(obj: dict) -> list[str]:
+    msg = obj.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(content, list):
+        return []
+    return [str(b.get("tool_use_id") or "") for b in content
+            if isinstance(b, dict) and b.get("type") == "tool_result"]
 
 
 def _owner_turn(obj: dict) -> bool:
@@ -218,10 +241,25 @@ def _owner_turn(obj: dict) -> bool:
 
 @dataclass
 class _Turn:
+    """One reply of the meeting window, and the events it answers."""
     eids: list[str]
     started: float
+    join: dict[str, int] = field(default_factory=dict)  # eid -> len(texts) when it arrived
     texts: list[str] = field(default_factory=list)
     last_at: float = 0.0
+    used: int = 0  # blocks of this turn already handled
+    own: dict[str, dict] = field(default_factory=dict)  # eid -> its own block
+    tools: set[str] = field(default_factory=set)  # tool calls still without a result
+    owes: bool = False  # a tool result came in: the reply goes on
+
+    def add(self, eid: str) -> None:
+        if eid not in self.eids:
+            self.eids.append(eid)
+            self.join[eid] = len(self.texts)
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.tools) or self.owes
 
 
 @dataclass
@@ -230,10 +268,17 @@ class _File:
     buf: bytes = b""
     window: bool = False
     turn: _Turn | None = None
+    seen: set[str] = field(default_factory=set)  # eids whose event record is in here
 
 
 class Tailer:
-    """Turns meeting-window replies into answers.jsonl rows. Driven by poll()."""
+    """Turns meeting-window replies into answers.jsonl rows. Driven by poll().
+
+    A block that names a known eid always goes to that event, whatever turn it shows up
+    in; blocks without a known eid go to the turn's events still without one. A turn
+    ends when the next one starts (typed text, or an event pushed after the reply's text
+    with no tool call in flight); a reply without a block falls back to its 💬 line only
+    once it has ended or gone quiet for SETTLE s with no tool call in flight."""
 
     def __init__(self, session: Path, projects: Path, clock: Callable[[], float] = time.time):
         self.session = Path(session)
@@ -252,18 +297,26 @@ class Tailer:
         now = self.clock()
         out: list[dict] = []
         self._read_events()
-        if self._open() and (self.discovered_at is None or now - self.discovered_at >= DISCOVER_EVERY):
+        for eid, ev in self.events.items():
+            if ev.get("dropped") and eid not in self.saved:
+                self._save(eid, {"say": str(ev["dropped"]), "confidence": "unsure",
+                                 "sources": [], "skip": False}, DROPPED, now, out)
+        if self._pending(now) and (self.discovered_at is None
+                                   or now - self.discovered_at >= DISCOVER_EVERY):
             self.discovered_at = now
-            self._discover()
+            self._discover(now)
         for path, fs in list(self.files.items()):
             if fs.window:
                 self._follow(Path(path), fs, now, out)
         for fs in self.files.values():
             t = fs.turn
-            if t is not None and t.texts and now - t.last_at >= SETTLE - 1e-6:
+            if t is not None and t.texts and not t.busy and now - t.last_at >= SETTLE - 1e-6:
                 self._settle(t, now, out)
         for eid, ev in self.events.items():
-            if eid not in self.saved and now - _num(ev.get("ts"), now) >= GIVE_UP - 1e-6:
+            if ev.get("dropped"):
+                continue
+            st = self.saved.get(eid, {}).get("status")
+            if st in (None, DROPPED) and now - _num(ev.get("ts"), now) >= GIVE_UP - 1e-6:
                 self._save(eid, None, "missing", now, out)
         return out
 
@@ -286,17 +339,28 @@ class Tailer:
                 obj = json.loads(row)
             except ValueError:
                 continue
-            if isinstance(obj, dict) and isinstance(obj.get("eid"), str) and EID.fullmatch(obj["eid"]):
-                self.events.setdefault(obj["eid"], obj)
+            if not (isinstance(obj, dict) and isinstance(obj.get("eid"), str)
+                    and EID.fullmatch(obj["eid"])):
+                continue
+            cur = self.events.get(obj["eid"])
+            if obj.get("dropped"):
+                if cur is None:
+                    self.events[obj["eid"]] = obj  # a request the channel did not send
+            elif cur is None or cur.get("dropped"):
+                self.events[obj["eid"]] = obj  # another meeting window did send it
 
-    def _open(self) -> set[str]:
-        """Events still without a final (block-based) answer."""
-        return {e for e in self.events if self.saved.get(e, {}).get("status") != DONE}
+    def _pending(self, now: float) -> list[str]:
+        """Events to look for: still without a block, not dropped, not yet seen in a
+        meeting window, and not given up on."""
+        return [e for e, ev in self.events.items()
+                if not ev.get("dropped") and self.saved.get(e, {}).get("status") != DONE
+                and not any(e in fs.seen for fs in self.files.values())
+                and now - _num(ev.get("ts"), now) < GIVE_UP + DISCOVER_EVERY]
 
     # --- finding the meeting window -----------------------------------------------------
 
-    def _discover(self) -> None:
-        pending = [e for e in self._open() if not self._located(e)]
+    def _discover(self, now: float) -> None:
+        pending = self._pending(now)
         if not pending:
             return
         oldest = min(_num(self.events[e].get("ts"), 0.0) for e in pending)
@@ -330,8 +394,9 @@ class Tailer:
             if any(n in data for n in needles) and self._holds_event(data, pending):
                 fs.window, fs.offset, fs.buf = True, 0, b""
             else:
-                keep = max(len(n) for n in needles)  # an eid split across two reads
-                fs.offset = max(fs.offset, st.st_size - keep)
+                # only whole rows count as searched: a row caught half-written is read
+                # again next time (an eid never spans rows)
+                fs.offset += data.rfind(b"\n") + 1
 
     def _holds_event(self, data: bytes, pending: list[str]) -> bool:
         """Whether the bytes contain an ears channel event (not just the eid text)."""
@@ -342,12 +407,10 @@ class Tailer:
                 obj = json.loads(row)
             except ValueError:
                 continue
-            if isinstance(obj, dict) and obj.get("type") == "user" and _event_eid(obj) in pending:
+            if isinstance(obj, dict) and obj.get("type") == "user" and any(
+                    e in pending for e in _event_eids(obj)):
                 return True
         return False
-
-    def _located(self, eid: str) -> bool:
-        return any(fs.turn is not None and eid in fs.turn.eids for fs in self.files.values())
 
     # --- following a meeting window -----------------------------------------------------
 
@@ -377,31 +440,61 @@ class Tailer:
     def _record(self, fs: _File, obj: dict, now: float, out: list) -> None:
         kind = obj.get("type")
         if kind == "user":
-            eid = _event_eid(obj)
-            if eid is not None:
-                if fs.turn is not None and not fs.turn.texts:
-                    fs.turn.eids.append(eid)  # pushed while the last one was unanswered
-                else:
-                    self._end(fs, now, out)
-                    fs.turn = _Turn([eid], now)
+            eids = _event_eids(obj)
+            if eids:
+                t = fs.turn
+                if t is None or (t.texts and not t.busy):
+                    self._end(fs, now, out)  # the reply was over: a new turn
+                    t = fs.turn = _Turn([], now)
+                for e in eids:  # pushed before the reply, or at a tool boundary inside it
+                    t.add(e)
+                fs.seen.update(eids)
+                return
+            done = _tool_results(obj)
+            if done:
+                if fs.turn is not None:
+                    fs.turn.tools.difference_update(done)
+                    fs.turn.owes = True
                 return
             if _owner_turn(obj):
                 self._end(fs, now, out)
+                fs.turn = _Turn([], now)  # the owner's own turn: answers no event
             return
-        if kind != "assistant" or fs.turn is None:
+        if kind != "assistant":
             return
         msg = obj.get("message")
         content = msg.get("content") if isinstance(msg, dict) else None
-        texts = _texts(content) if isinstance(content, list) else []
-        if not texts:
+        if not isinstance(content, list):
             return
         t = fs.turn
-        t.texts.extend(texts)
+        if t is None:
+            t = fs.turn = _Turn([], now)
+        t.owes = False
         t.last_at = now
+        for b in content:
+            if isinstance(b, dict) and b.get("type") == "tool_use":
+                t.tools.add(str(b.get("id") or ""))
+        texts = _texts(content)
+        if not texts:
+            return
+        t.texts.extend(texts)
         blocks = parse_blocks("\n".join(t.texts))
-        if blocks:
-            self._answer(t, blocks, now, out)
-            fs.turn = None
+        fresh, t.used = blocks[t.used:], len(blocks)
+        for b in fresh:
+            self._route(t, b, now, out)
+
+    def _route(self, t: _Turn, b: dict, now: float, out: list) -> None:
+        eid = b["eid"]
+        if eid is not None and eid in self.events and not self.events[eid].get("dropped"):
+            self._save(eid, b, DONE, now, out)
+            if eid in t.eids:
+                t.own[eid] = b
+            return
+        for e in t.eids:  # no (known) eid: the turn's first event still without a block
+            if e not in t.own and self.saved.get(e, {}).get("status") != DONE:
+                t.own[e] = b
+                self._save(e, b, DONE, now, out)
+                return
 
     def _end(self, fs: _File, now: float, out: list) -> None:
         """The turn is over (the next one started): what it holds is all there is."""
@@ -411,23 +504,24 @@ class Tailer:
             self._settle(t, now, out)
 
     def _settle(self, t: _Turn, now: float, out: list) -> None:
-        got = fallback("\n".join(t.texts))
+        """Events of an ended (or quiet) turn without their own block: share the block of
+        an event pushed together with them, else fall back to the reply's 💬 line."""
+        main = next((e for e in reversed(t.eids) if e in t.own), None)
         for eid in t.eids:
-            if got is not None and self.saved.get(eid, {}).get("status") in (None, "missing"):
+            if eid in t.own or self.saved.get(eid, {}).get("status") == DONE:
+                continue
+            if main is not None and t.join.get(eid) == t.join.get(main):
+                self._save(eid, t.own[main], DONE, now, out, shared_with=main)
+                continue
+            if self.saved.get(eid, {}).get("status") not in (None, "missing", DROPPED):
+                continue
+            got = None
+            for text in reversed(t.texts[t.join.get(eid, 0):]):  # the latest answer line
+                got = fallback(text)
+                if got is not None:
+                    break
+            if got is not None:
                 self._save(eid, got, "fallback", now, out)
-
-    def _answer(self, t: _Turn, blocks: list[dict], now: float, out: list) -> None:
-        mine = {b["eid"]: b for b in blocks if b["eid"] in t.eids}
-        spare = [b for b in blocks if b["eid"] not in t.eids]
-        for eid in t.eids:  # blocks naming no (known) eid go to the turn's events in order
-            if eid not in mine and spare:
-                mine[eid] = spare.pop(0)
-        main = next((e for e in reversed(t.eids) if e in mine), None)
-        for eid in t.eids:
-            if eid in mine:
-                self._save(eid, mine[eid], DONE, now, out)
-            elif main is not None:
-                self._save(eid, mine[main], DONE, now, out, shared_with=main)
 
     # --- saving -------------------------------------------------------------------------
 

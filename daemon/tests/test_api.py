@@ -458,6 +458,45 @@ def test_variant(srv, sess, window):
     assert srv.post("/variant", {"eid": E1, "want": "louder"}).status_code == 400
 
 
+def test_dropped_request_is_a_failed_answer_with_the_reason(srv, sess):
+    answers.log_event(sess, {"eid": E1, "ts": time.time(), "kind": "ask", "speaker": "You",
+                             "t": 0.0, "at": "00:00:00", "lang": "", "questions": [],
+                             "text": "Recap the last 5 minutes",
+                             "dropped": requests.DROP_REPEAT})
+    time.sleep(0.3)
+    (a,) = srv.get("/state").json()["answers"]
+    assert a["state"] == "failed" and a["say"] == requests.DROP_REPEAT
+    assert a["kind"] == "ask" and a["question"] == "Recap the last 5 minutes"
+
+
+def test_ask_nobody_picks_up_fails_after_a_while(tmp_path, root, sess, window):
+    # review I1: the app never waits forever on an eid
+    s = Server(tmp_path, root, request_wait=0.3)
+    try:
+        ev = Events(s)
+        eid = s.post("/ask", {"text": "Recap the last 5 minutes"}).json()["eid"]
+        a = ev.next("answer", lambda d: d["eid"] == eid)
+        assert a["state"] == "failed" and a["say"] == requests.DROP_UNCLAIMED
+        assert a["question"] == "Recap the last 5 minutes" and a["kind"] == "ask"
+        ev.close()
+    finally:
+        s.close()
+
+
+def test_ask_the_window_sends_does_not_fail(tmp_path, root, sess, window):
+    s = Server(tmp_path, root, request_wait=0.5)
+    try:
+        eid = s.post("/ask", {"text": "Recap"}).json()["eid"]
+        answers.log_event(sess, {"eid": eid, "ts": time.time(), "kind": "ask", "speaker": "You",
+                                 "t": 0.0, "at": "00:00:00", "lang": "", "questions": [],
+                                 "text": "Recap"})
+        time.sleep(1.0)
+        (a,) = s.get("/state").json()["answers"]
+        assert a["state"] == "thinking"
+    finally:
+        s.close()
+
+
 def test_feedback_is_stored_locally(srv, sess):
     log_event(sess)
     assert srv.post("/feedback", {"eid": E1, "good": True}).json() == {"ok": True}

@@ -128,21 +128,30 @@ def test_requests_written_before_the_channel_attached_are_not_replayed(sess):
     assert r.events == []
 
 
+def dropped(sess):
+    return {e["eid"]: e["dropped"] for e in answers.read_events(sess) if e.get("dropped")}
+
+
 def test_stale_requests_are_dropped(sess):
     r = Rig()
     r.tick()
-    requests.add_ask("from long ago", now=r.clock.t - requests.MAX_AGE - 1)
+    eid = requests.add_ask("from long ago", now=r.clock.t - requests.MAX_AGE - 1)
     r.settle()
     assert r.events == []
+    assert dropped(sess) == {eid: requests.DROP_STALE}  # review I1: the app hears of it
+    (rec,) = answers.read_events(sess)
+    assert rec["kind"] == "ask" and rec["text"] == "from long ago"
 
 
 def test_requests_only_while_recording(sess):
     state.update(lambda s: setattr(s, "stopped_at", T0) or s)
     r = Rig()
     r.tick()
-    requests.add_ask("anyone?", now=r.clock.t)
+    eid = requests.add_ask("anyone?", now=r.clock.t)
     r.settle()
     assert r.events == []
+    assert dropped(sess) == {eid: requests.DROP_STOPPED}
+    assert requests.DROP_STOPPED == "Not sent: the recording has stopped."
 
 
 def test_asks_go_out_even_with_live_answers_off(sess):
@@ -162,16 +171,18 @@ def test_duplicates_are_sent_once(sess):
     row = (sess.parent.parent / requests.REQUESTS_FILE).read_text()
     with open(sess.parent.parent / requests.REQUESTS_FILE, "a") as f:
         f.write(row)
-    requests.add_ask("Recap the last 5 minutes", now=r.clock.t)
+    again = requests.add_ask("Recap the last 5 minutes", now=r.clock.t)
     r.settle(6)
     assert [e["meta"]["eid"] for e in r.events] == [eid]
+    assert dropped(sess) == {again: requests.DROP_REPEAT}
+    assert requests.DROP_REPEAT == "Not sent: the same question was asked a few seconds ago."
 
 
 def test_requests_are_bounded_and_spaced(sess):
     r = Rig()
     r.tick()
-    for i in range(requests.QUEUE_MAX + 4):
-        requests.add_ask(f"question number {i}", now=r.clock.t)
+    eids = [requests.add_ask(f"question number {i}", now=r.clock.t)
+            for i in range(requests.QUEUE_MAX + 4)]
     r.tick(0.3)
     assert len(r.events) == 1  # one at a time
     r.settle(20)
@@ -179,6 +190,8 @@ def test_requests_are_bounded_and_spaced(sess):
     texts = [e["content"] for e in r.events]
     assert any("question number 0" in t for t in texts)  # the first goes out at once
     assert any(f"question number {requests.QUEUE_MAX + 3}" in t for t in texts)  # newest kept
+    sent = {e["meta"]["eid"] for e in r.events}
+    assert dropped(sess) == {e: requests.DROP_BUSY for e in eids if e not in sent}
 
 
 def test_variant_names_the_earlier_answer_and_the_wanted_form(sess):
@@ -207,9 +220,12 @@ def test_variant_names_the_earlier_answer_and_the_wanted_form(sess):
 def test_variant_of_an_unknown_eid_is_dropped(sess):
     r = Rig()
     r.tick()
-    requests.add_variant("f" * 16, "shorter", now=r.clock.t)
+    eid = requests.add_variant("f" * 16, "shorter", now=r.clock.t)
     r.settle()
     assert r.events == []
+    assert dropped(sess) == {eid: requests.DROP_UNKNOWN}
+    rec = answers.read_events(sess)[-1]
+    assert rec["kind"] == "variant" and rec["variant_of"] == "f" * 16 and rec["want"] == "shorter"
 
 
 def test_meeting_questions_and_asks_both_go_out(sess):

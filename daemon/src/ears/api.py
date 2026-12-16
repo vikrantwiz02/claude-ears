@@ -46,6 +46,8 @@ TODOS_FILE = "todos.json"
 FEEDBACK_FILE = "feedback.json"
 BRIEF_FILE = "brief.json"
 ERROR_REPEAT = 60.0  # s before the same error text is sent again
+REQUEST_WAIT = 20.0  # s an ask/variant may wait for the meeting window before it has failed
+MISSING_SAY = "No answer came back from the meeting window."
 QUEUE_MAX = 2000  # events held for a slow SSE client before it is dropped
 WANTS = requests.WANTS
 SETTINGS_KEYS = ("live_answers", "answer_length", "answer_language", "effort", "project_folder",
@@ -147,6 +149,7 @@ class Tracker:
         self.brief = self._load_brief()
         self.errors: dict[str, float] = {}
         self.busy: set[str] = set()
+        self.issued: dict[str, dict] = {}  # eid -> request row and when this API wrote it
         self._reset(None)
 
     # --- session state --------------------------------------------------------------------
@@ -202,6 +205,7 @@ class Tracker:
             for line in self._read_lines():
                 self.api.hub.publish("line", self.line_obj(line))
                 self._judge(line)
+            self._unclaimed(now)
             self._answers()
             rec = self.recording(s)
             st = self.status_obj(s)
@@ -271,6 +275,36 @@ class Tracker:
             p = open_points[0]
             self.api.hub.publish("nudge", {"text": p["text"], "key": p["key"]})
 
+    def issue(self, row: dict, session: Path) -> None:
+        """An ask/variant this API wrote: if no meeting window takes it up within
+        REQUEST_WAIT s, it is logged as dropped (and so reaches the app as failed)."""
+        with self.lock:
+            self.issued[row["eid"]] = {"row": row, "session": Path(session),
+                                       "at": time.monotonic()}
+
+    def _unclaimed(self, now: float) -> None:
+        for eid, info in list(self.issued.items()):
+            sess = info["session"]
+            if self.tailer is not None and sess == self.session and eid in self.tailer.events:
+                del self.issued[eid]
+                continue
+            if now - info["at"] < self.api.request_wait:
+                continue
+            del self.issued[eid]
+            if sess != self.session:
+                continue
+            if any(e["eid"] == eid for e in answers.read_events(sess)):
+                continue
+            orig = None
+            if info["row"].get("kind") == "variant":
+                orig = next((e for e in answers.read_events(sess)
+                             if e["eid"] == info["row"].get("of") and not e.get("dropped")), None)
+            try:
+                answers.log_event(sess, requests.drop_record(info["row"], requests.DROP_UNCLAIMED,
+                                                             time.time(), orig))
+            except OSError:
+                log.exception("could not note an unclaimed request")
+
     def _answers(self) -> None:
         if self.tailer is None:
             return
@@ -303,10 +337,15 @@ class Tracker:
         if line_id:
             t = self.tr.get(line_id)
             tr = t.get("tr") if isinstance(t, dict) else None
+        status = saved.get("status") if saved else None
+        if status == answers.DROPPED and not ev.get("dropped"):
+            saved = status = None  # another meeting window did send it
+        say = str(saved.get("say") or "") if saved else ""
         if saved is None:
             st = "thinking"
-        elif saved.get("status") == "missing":
+        elif status in ("missing", answers.DROPPED):
             st = "failed"
+            say = say or MISSING_SAY
         elif saved.get("skip"):
             st = "skipped"
         else:
@@ -317,7 +356,7 @@ class Tracker:
             "t": float(ev["t"]) if isinstance(ev.get("t"), (int, float)) else 0.0,
             "speaker": str(ev.get("speaker") or ""), "question": question, "question_tr": tr,
             "kind": ev.get("kind") if ev.get("kind") in ("question", "wake", "ask", "variant") else "question",
-            "state": st, "say": str(saved.get("say") or "") if saved else "",
+            "state": st, "say": say,
             "confidence": conf if conf in answers.CONFIDENCE else "unsure",
             "sources": list(saved.get("sources") or []) if saved else [],
             "variant_of": ev.get("variant_of"), "want": ev.get("want") if ev.get("want") in WANTS else None,
@@ -774,7 +813,7 @@ class Api:
     def __init__(self, deps: cli.Deps | None = None, runner: helpers.Runner = helpers.claude_runner,
                  projects: Path | None = None, poll: float = 0.5, translate_every: float = 3.0,
                  todo_every: float = 60.0, talk_every: float = 2.0, idle: float = 60.0,
-                 heartbeat: float = 15.0):
+                 heartbeat: float = 15.0, request_wait: float = REQUEST_WAIT):
         self.deps = deps or cli.Deps()
         self.runner = runner
         self.projects = Path(projects) if projects else chats.projects_dir()
@@ -784,6 +823,7 @@ class Api:
         self.talk_every = talk_every
         self.idle = idle
         self.heartbeat = heartbeat
+        self.request_wait = request_wait
         self.token = secrets.token_urlsafe(32)
         self.hub = Hub()
         self.stopping = threading.Event()
@@ -935,9 +975,11 @@ class Api:
             text = requests.clean_text(b.get("text"))
         except ValueError as e:
             raise ApiError(400, str(e)) from None
-        self._recording()
+        s = self._recording()
         self._window()
-        return {"eid": requests.add_ask(text)}
+        eid = requests.add_ask(text)
+        self.tracker.issue({"eid": eid, "kind": "ask", "text": text}, Path(s.session))
+        return {"eid": eid}
 
     def r_variant(self, b: dict) -> dict:
         eid, want = b.get("eid"), b.get("want")
@@ -949,7 +991,9 @@ class Api:
         if not any(e["eid"] == eid for e in answers.read_events(Path(s.session))):
             raise ApiError(404, "That answer is unknown.")
         self._window()
-        return {"eid": requests.add_variant(eid, want)}
+        new = requests.add_variant(eid, want)
+        self.tracker.issue({"eid": new, "kind": "variant", "of": eid, "want": want}, Path(s.session))
+        return {"eid": new}
 
     def r_feedback(self, b: dict) -> dict:
         eid, good = b.get("eid"), b.get("good")

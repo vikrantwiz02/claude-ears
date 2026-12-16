@@ -485,24 +485,36 @@ class Watcher:
             self.req_seen.popitem(last=False)
         if now - row["ts"] > requests.MAX_AGE:
             log.info("dropped a stale %s request", row["kind"])
+            self._drop(row, requests.DROP_STALE)
             return
         key = (row["kind"], row.get("text"), row.get("of"), row.get("want"))
         self.req_recent = {k: t for k, t in self.req_recent.items()
                            if now - t < requests.DEDUPE_WINDOW}
         if key in self.req_recent:
             log.info("dropped a repeated %s request", row["kind"])
+            self._drop(row, requests.DROP_REPEAT)
             return
         self.req_recent[key] = now
         self.req_queue.append(row)
         while len(self.req_queue) > requests.QUEUE_MAX:
-            self.req_queue.pop(0)
+            self._drop(self.req_queue.pop(0), requests.DROP_BUSY)
             log.info("too many requests at once: dropped the oldest")
+
+    def _drop(self, row: dict, reason: str) -> None:
+        """Log a request that is not sent, so the app's waiting answer ends."""
+        orig = None
+        if row.get("kind") == "variant" and self.session is not None:
+            orig = next((e for e in reversed(answers.read_events(Path(self.session)))
+                         if e["eid"] == row.get("of") and not e.get("dropped")), None)
+        self._log(requests.drop_record(row, reason, self.clock(), orig))
 
     def _flush_requests(self, now: float, recording: bool) -> None:
         if not self.req_queue:
             return
         if not recording or self.session is None:
             log.info("not recording: dropped %d request(s)", len(self.req_queue))
+            for row in self.req_queue:
+                self._drop(row, requests.DROP_STOPPED)
             self.req_queue = []
             return
         if self.req_last is not None and now - self.req_last < requests.GAP - EPS:
@@ -510,6 +522,7 @@ class Watcher:
         row = self.req_queue.pop(0)
         built = self._ask_event(row) if row["kind"] == "ask" else self._variant_event(row)
         if built is None:
+            self._drop(row, requests.DROP_UNKNOWN)
             return
         self.req_last = now
         params, record = built
@@ -544,8 +557,8 @@ class Watcher:
 
     def _variant_event(self, row: dict) -> tuple[dict, dict] | None:
         session = Path(self.session)
-        orig = next((e for e in reversed(answers.read_events(session)) if e["eid"] == row["of"]),
-                    None)
+        orig = next((e for e in reversed(answers.read_events(session))
+                     if e["eid"] == row["of"] and not e.get("dropped")), None)
         if orig is None:
             log.info("dropped a variant of an unknown answer")
             return None

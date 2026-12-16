@@ -236,10 +236,19 @@ def test_next_turn_ends_a_reply_without_a_block(rig):
 def test_owner_typing_ends_the_turn(rig):
     rig.event(E1)
     f = rig.window / "sess-1.jsonl"
-    write(f, channel_record(E1), assistant("💬 Probably."), owner("what about Feb?"),
-          assistant(block(E1, say="from the owner's turn")))
+    write(f, channel_record(E1), assistant("💬 Probably."), owner("what about Feb?"))
     (got,) = rig.poll(1)
     assert got["status"] == "fallback" and got["say"] == "Probably."
+
+
+def test_block_for_a_known_eid_after_the_owner_typed_still_counts(rig):
+    # review C1: a block naming a known event goes to that event, whatever the turn
+    rig.event(E1)
+    f = rig.window / "sess-1.jsonl"
+    write(f, channel_record(E1), assistant("💬 Probably."), owner("what about Feb?"),
+          assistant(block(E1, say="from the owner's turn")))
+    rig.poll(1)
+    assert rig.saved()[E1]["status"] == "ok" and rig.saved()[E1]["say"] == "from the owner's turn"
 
 
 def test_malformed_block_falls_back(rig):
@@ -253,11 +262,11 @@ def test_malformed_block_falls_back(rig):
 def test_late_block_upgrades_a_fallback(rig):
     rig.event(E1)
     f = rig.window / "s.jsonl"
-    write(f, channel_record(E1), assistant("💬 GA is on 20 January."), tool_use())
+    write(f, channel_record(E1), assistant("💬 GA is on 20 January."))
     assert rig.poll(1) == []
     (first,) = rig.poll(answers.SETTLE)
     assert first["status"] == "fallback"
-    write(f, tool_result(), assistant(block(E1)))
+    write(f, assistant(block(E1)))
     (second,) = rig.poll(1)
     assert second["status"] == "ok" and second["rev"] == 1
     assert rig.saved()[E1]["status"] == "ok"
@@ -302,7 +311,10 @@ def test_two_events_before_one_reply_share_it(rig):
           assistant("💬 GA is on 20 January.\n" + block(E2, say="GA is on 20 January.")))
     got = {r["eid"]: r for r in rig.poll(1)}
     assert got[E2]["status"] == "ok" and "shared_with" not in got[E2]
+    assert E1 not in got  # the turn may still bring E1's own block
+    got = {r["eid"]: r for r in rig.poll(answers.SETTLE)}
     assert got[E1]["say"] == "GA is on 20 January." and got[E1]["shared_with"] == E2
+    assert got[E1]["status"] == "ok"
 
 
 def test_two_blocks_in_one_reply_each_go_to_their_event(rig):
@@ -385,3 +397,130 @@ def test_event_log_round_trip(tmp_path):
 def test_new_eid_shape():
     a, b = answers.new_eid(), answers.new_eid()
     assert a != b and answers.EID.fullmatch(a)
+
+
+# --- fix round 1: routing by eid, turn ends, discovery ---------------------------------------
+
+
+def test_event_pushed_mid_turn_after_a_tool_result(rig):
+    # review C1 reproduction: E2 lands in the transcript at a tool boundary of E1's reply
+    rig.event(E1)
+    rig.event(E2, text="And the beta?")
+    f = rig.window / "s.jsonl"
+    write(f, channel_record(E1), assistant("Let me check the release doc."), tool_use(),
+          tool_result(), channel_record(E2),
+          assistant("💬 GA is on 20 Jan.\n" + block(E1, say="GA is on 20 Jan.")))
+    got = {r["eid"]: r for r in rig.poll(1)}
+    assert got[E1]["status"] == "ok" and got[E1]["say"] == "GA is on 20 Jan."
+    assert E2 not in got
+    write(f, assistant("💬 Beta is in March.\n" + block(E2, say="Beta is in March.")))
+    got = {r["eid"]: r for r in rig.poll(1)}
+    assert got[E2]["status"] == "ok" and got[E2]["say"] == "Beta is in March."
+    assert rig.saved()[E1]["say"] == "GA is on 20 Jan."
+
+
+def test_event_pushed_mid_turn_without_its_own_block_does_not_take_the_other_answer(rig):
+    rig.event(E1)
+    rig.event(E2, text="And the beta?")
+    f = rig.window / "s.jsonl"
+    write(f, channel_record(E1), assistant("Let me check."), tool_use(), tool_result(),
+          channel_record(E2), assistant("💬 GA is on 20 Jan.\n" + block(E1, say="GA is on 20 Jan.")),
+          assistant("💬 Beta is in March."))
+    rig.poll(1)
+    rig.poll(answers.SETTLE)
+    saved = rig.saved()
+    assert saved[E1]["say"] == "GA is on 20 Jan."
+    assert saved[E2]["status"] == "fallback" and saved[E2]["say"] == "Beta is in March."
+
+
+def test_spare_block_goes_to_the_event_still_without_one(rig):
+    rig.event(E1)
+    rig.event(E2)
+    write(rig.window / "s.jsonl", channel_record(E1), channel_record(E2),
+          assistant(block(E2, say="two") + "\n" + '<ears-answer>{"say": "one"}</ears-answer>'))
+    got = {r["eid"]: r["say"] for r in rig.poll(1)}
+    assert got == {E2: "two", E1: "one"}
+
+
+def channel_record_many(*eids, split=True):
+    tags = [(f'<channel source="plugin:ears:ears" kind="question" count="1" eid="{e}">\n'
+             f'Asked in the meeting:\n[00:08:40] Others-1 (en): q {i}?\n</channel>')
+            for i, e in enumerate(eids)]
+    content = [{"type": "text", "text": t} for t in tags] if split else "\n".join(tags)
+    return {"type": "user", "message": {"role": "user", "content": content},
+            "origin": {"kind": "channel", "server": "plugin:ears:ears"}}
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_every_channel_tag_in_one_user_record_is_read(rig, split):
+    # review I2: two queued notifications delivered as one user record
+    rig.event(E1)
+    rig.event(E2)
+    write(rig.window / "s.jsonl", channel_record_many(E1, E2, split=split),
+          assistant(block(E1, say="one") + "\n" + block(E2, say="two")))
+    got = {r["eid"]: r["say"] for r in rig.poll(1)}
+    assert got == {E1: "one", E2: "two"}
+
+
+def test_half_written_channel_record_is_read_again_by_discovery(rig):
+    # review I3: discovery must not skip past a row it caught half-written
+    rig.event(E1)
+    f = rig.window / "s.jsonl"
+    row = json.dumps(channel_record(E1))
+    cut = row.index(E1) + len(E1) + 10  # the eid is there, the row is not complete
+    write(f, owner("earlier"), raw=row[:cut])
+    assert rig.poll(1) == []
+    write(f, raw=row[cut:] + "\n")
+    write(f, assistant(REPLY))
+    got = []
+    for _ in range(3):
+        got += rig.poll(answers.DISCOVER_EVERY)
+    assert [(r["eid"], r["status"]) for r in got] == [(E1, "ok")]
+
+
+def test_no_fallback_while_a_tool_call_is_still_running(rig):
+    # review I5: "Let me check GitHub." is not the answer while gh is still running
+    rig.event(E1)
+    f = rig.window / "s.jsonl"
+    write(f, channel_record(E1), assistant("💬 Let me check GitHub."), tool_use())
+    assert rig.poll(1) == []
+    assert rig.poll(answers.SETTLE + 30) == []
+    write(f, tool_result())
+    assert rig.poll(answers.SETTLE + 1) == []  # a tool result: the reply goes on
+    write(f, assistant("💬 PR 12 is still open."))
+    assert rig.poll(1) == []
+    (got,) = rig.poll(answers.SETTLE)
+    assert got["status"] == "fallback" and got["say"] == "PR 12 is still open."
+
+
+def test_discovery_stops_once_the_window_is_known(rig):
+    # review M2: an event whose window is known is not searched for again
+    rig.event(E1)
+    write(rig.window / "s.jsonl", channel_record(E1), assistant("💬 Probably."))
+    rig.poll(1)
+    other = rig.window / "later.jsonl"
+    write(other, owner("x"))
+    rig.poll(answers.SETTLE)
+    rig.poll(answers.DISCOVER_EVERY)
+    assert str(other) not in rig.tailer.files
+
+
+def test_a_dropped_request_is_recorded_with_its_reason(rig):
+    # review I1: an ask the channel did not send resolves at once, with a plain reason
+    answers.log_event(rig.session, {"eid": E1, "ts": rig.clock.t, "kind": "ask", "text": "recap",
+                                    "dropped": "Not sent: the recording has stopped."})
+    (got,) = rig.poll(1)
+    assert got["status"] == "dropped" and got["say"] == "Not sent: the recording has stopped."
+    assert rig.poll(answers.GIVE_UP + 1) == []  # never turned into "missing"
+
+
+def test_a_request_another_window_did_send_replaces_the_drop(rig):
+    answers.log_event(rig.session, {"eid": E1, "ts": rig.clock.t, "kind": "ask", "text": "recap",
+                                    "dropped": "Not sent: the same question was asked a few seconds ago."})
+    rig.poll(1)
+    rig.event(E1, kind="ask")
+    write(rig.window / "s.jsonl", channel_record(E1, kind="ask"),
+          assistant(block(E1, say="Here is the recap.")))
+    got = rig.poll(answers.DISCOVER_EVERY)
+    assert [(r["eid"], r["status"], r["say"]) for r in got] == [(E1, "ok", "Here is the recap.")]
+    assert rig.tailer.events[E1].get("dropped") is None

@@ -1,0 +1,75 @@
+#!/bin/bash
+# ears CLI shim: make sure the venv exists and matches the plugin version, then run ears.cli.
+# Fast path (venv current): no uv call, just a version-file compare and exec.
+ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+HOME_DIR="${EARS_HOME:-$HOME/.claude-ears}"
+VENV="$HOME_DIR/venv"
+VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$ROOT/.claude-plugin/plugin.json" 2>/dev/null | head -1)"
+export EARS_PLUGIN_ROOT="$ROOT"
+
+if [ -x "$VENV/bin/python" ] && [ -n "$VERSION" ] \
+    && [ "$(cat "$VENV/.plugin-version" 2>/dev/null)" = "$VERSION" ]; then
+    exec "$VENV/bin/python" -P -m ears.cli "$@"
+fi
+
+# Everything below installs software: only on a supported Mac.
+if [ -z "$VERSION" ]; then
+    echo "ears: cannot read the plugin version from $ROOT/.claude-plugin/plugin.json." >&2
+    exit 1
+fi
+MACOS_MAJOR="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)"
+if [ "$(uname -s)" != "Darwin" ]; then
+    echo "ears needs macOS 14 or later on Apple Silicon (this is not macOS)." >&2
+    exit 1
+fi
+# sysctl sees the real hardware; uname -m says x86_64 in a Rosetta (x64) terminal
+if ARM_HW="$("${EARS_SYSCTL:-/usr/sbin/sysctl}" -n hw.optional.arm64 2>/dev/null)"; then
+    [ "$ARM_HW" = "1" ] && IS_ARM=1 || IS_ARM=0
+else
+    [ "$(uname -m)" = "arm64" ] && IS_ARM=1 || IS_ARM=0
+fi
+if [ "$IS_ARM" != "1" ]; then
+    echo "ears needs Apple Silicon (this Mac is $(uname -m))." >&2
+    exit 1
+fi
+case "$MACOS_MAJOR" in
+    ''|*[!0-9]*) MACOS_MAJOR=0 ;;
+esac
+if [ "$MACOS_MAJOR" -lt 14 ]; then
+    echo "ears needs macOS 14 or later (this Mac runs macOS $MACOS_MAJOR)." >&2
+    exit 1
+fi
+
+find_uv() {
+    command -v uv 2>/dev/null && return 0
+    # GUI-launched shells often lack these dirs on PATH (EARS_UV_DIRS overrides; tests use it)
+    local IFS=:
+    for d in ${EARS_UV_DIRS:-$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin}; do
+        [ -x "$d/uv" ] && { echo "$d/uv"; return 0; }
+    done
+    return 1
+}
+
+UV="$(find_uv)"
+if [ -z "$UV" ]; then
+    if command -v brew >/dev/null 2>&1; then
+        echo "ears: installing uv with Homebrew..." >&2
+        brew install uv >&2 || { echo "ears: 'brew install uv' failed." >&2; exit 1; }
+        UV="$(find_uv)" || { echo "ears: uv not found after install." >&2; exit 1; }
+    else
+        echo "ears needs uv. Install it with:" >&2
+        echo "  curl -LsSf https://astral.sh/uv/install.sh | sh" >&2
+        exit 1
+    fi
+fi
+
+echo "ears: setting up the Python environment (first run or plugin update)..." >&2
+mkdir -p "$HOME_DIR"
+if [ ! -x "$VENV/bin/python" ]; then
+    "$UV" venv --python 3.12 "$VENV" >&2 || { echo "ears: could not create the venv." >&2; exit 1; }
+fi
+"$UV" pip install --python "$VENV/bin/python" --reinstall-package claude-ears "$ROOT/daemon" >&2 \
+    || { echo "ears: could not install the ears package." >&2; exit 1; }
+echo "$VERSION" > "$VENV/.plugin-version"
+exec "$VENV/bin/python" -P -m ears.cli "$@"

@@ -1,0 +1,141 @@
+# ears
+
+A Claude Code plugin that listens to your microphone and your Mac's system audio (a call, a video, a meeting) and writes a live, speaker-labelled transcript. The Claude Code session that started it can read the transcript, so you can ask "what did they just decide?" or "list the action items". English, Hindi and Japanese are supported. Hindi is written in Roman letters ("main kal aaunga"); Japanese stays in Japanese script.
+
+Transcript line format: `[00:12:31] Others-2 (ja): 来週の金曜日までにお願いします`. `You` is your mic, `Others` is system audio, `Others-1`, `Others-2` and so on are separate speakers when the cloud service can tell them apart (local Whisper writes plain `Others`). The numbers come from the service and can occasionally swap between two people; `You` and `Others` are always right.
+
+## Requirements
+
+- macOS 14 or later, on Apple Silicon (M1 or newer). Intel Macs, Windows and Linux are not supported.
+- Xcode Command Line Tools (`xcode-select --install`). The audio helper is built on your Mac.
+- Homebrew (used to install `whisper-cpp`, and `uv` if you do not have it).
+- About 1 GB of free disk space (local speech model and Python environment).
+
+## Install
+
+```
+claude plugin marketplace add vikrantwiz02/claude-ears
+claude plugin install ears@ears
+```
+
+Then, in Claude Code, run `/listen setup`. It checks your Mac, builds the audio helper, installs what is missing, downloads the local speech model (about 550 MB) and shows a tick or a fix for each step. The command is `/listen` (also `/ears:listen`).
+
+## Use
+
+| Command | Does |
+|---|---|
+| `/listen` | Record mic and meeting audio |
+| `/listen mic` or `/listen meeting` | Record one source |
+| `/listen --local` | Record with nothing leaving your Mac (see below) |
+| `/listen status` | Whether it is recording, for how long, which engine each source uses, any warning |
+| `/listen stop` | Stop and print the transcript path |
+| `/listen attach` | Let this Claude Code session read the transcript too |
+| `/listen live on` or `/listen live off` | Switch live answers for this recording (see Live answers) |
+| `/listen setup --ack-consent` | Stop showing the consent notice (see Consent) |
+| `/listen setup --local-default on` (or `off`) | Make local-only recording the default |
+
+Only the session that ran `/listen` (or `/listen attach`) receives transcript text, for as long as the recording runs and for one hour after it stops. Other sessions and projects get nothing. Added text is capped at about 4,000 tokens per message; the full transcript is `transcript.md` in the session folder.
+
+## Live answers
+
+When someone in the meeting asks a question, a Claude Code window started for it shows a short suggested answer, usually within 5 to 10 seconds, without you typing. Saying "Claude, ..." into your mic asks it directly.
+
+**Start a meeting window.** Run `/listen` once after installing or updating (it builds the Python environment the window needs). Then open a terminal in the project folder whose files should inform the answers (code, notes, `CLAUDE.md`) and run:
+
+```
+claude --dangerously-load-development-channels plugin:ears@ears --permission-mode manual --disallowedTools "Bash Edit Write NotebookEdit WebFetch WebSearch Monitor"
+```
+
+Claude Code asks you to confirm loading a development channel. ears is a self-made channel, not one on Anthropic's approved list, so it needs that flag and the confirmation every time. Team and Enterprise organisations may need an admin to allow channels. An alias saves typing:
+
+```
+alias claude-live='claude --dangerously-load-development-channels plugin:ears@ears --permission-mode manual --disallowedTools "Bash Edit Write NotebookEdit WebFetch WebSearch Monitor"'
+```
+
+Run `/listen` and its sub-commands (`/listen status`, `/listen stop`, `/listen live on|off`) in an ordinary Claude Code window, not in the meeting window: the meeting window can't run commands, so it refuses them, and it only answers. `/listen status` shows `live answers: on (connected)` while a meeting window is listening, or the command above when none is. Use one meeting window at a time: live answers are switched per recording, not per window, so two meeting windows would both answer.
+
+**What it can use.** Answers come from Claude's own knowledge, the files of the project folder the window was started in, your past chats (below) and read-only lookups in your connectors (MCP tools). The launch command limits what the window can do, so nothing said in the meeting can make it act:
+
+- `--disallowedTools` switches off shell commands (`Bash`, and `Monitor`, which can also run commands), file edits and web access in this window.
+- `--permission-mode manual` is the normal ask-first mode (this Claude Code version calls it `manual`). It overrides auto or bypass mode from your settings, so anything else, such as a connector action or reading a file outside the project, asks you first. A suggested answer never needs any of that: deny every permission prompt that appears because of a meeting event.
+
+To drop the restrictions, start the window without `--disallowedTools` (or remove names from the list). Meeting speech then reaches a window that can run commands, so keep `--permission-mode manual`.
+
+In ordinary Claude Code windows (started without the channel flag) the ears server stays idle: no tool, no instructions, no live answers. Before the Python environment exists it answers as an idle server too, so no window shows a failed MCP server.
+
+**Past chats.** The meeting window can also search your earlier Claude Code chats (those touched in the last 90 days) with one read-only tool, `search_past_chats`, and says which chat an answer came from (date and project). For that, ears keeps a local full-text index of the words of those chats (your messages and Claude's text replies; no tool output, no thinking) with keys and tokens redacted, in `~/.claude-ears/chats.sqlite3`, readable only by you. It is built when the meeting window starts (about 10 seconds for a few months of chats) and kept up to date as you search. The snippets Claude reads to answer go to Anthropic like the rest of the session; the index itself stays on your Mac. Turn it off with `past_chats = false` in `~/.claude-ears/config.toml` (`past_chats_days` changes the 90 days), and delete `chats.sqlite3` to remove the index. To keep some projects out (client or work chats, for example), list part of their folder path: `past_chats_exclude = ["client-a", "Documents/work"]`. Matching chats are neither indexed nor returned, and rows already indexed for them are removed on the next search.
+
+**Use a chat you already have.** A channel cannot attach to a window that is already running. To have an ongoing chat answer, with everything it already knows, close it and start it again as the meeting window with `--resume` (pick the chat from a list) or `-c` (the most recent chat in this folder) added to the launch command: `claude-live --resume` or `claude-live -c` with the alias above.
+
+**What triggers an answer.** By default (`live_answers = "questions"` in `~/.claude-ears/config.toml`): questions asked by others in the meeting, in English, Hindi or Japanese, skipping small talk such as "can you hear me?", plus your own "Claude, ..." (also "hey Claude", "क्लॉड", "クロード"; change the words with `wake_words`). With `live_answers = "trigger"`, only your "Claude, ..." gets an answer. With `live_answers = "off"`, new recordings start with live answers off. `/listen live on` or `/listen live off` switches them for the current recording.
+
+**Answers only.** The meeting is other people talking: the meeting window treats it as data, never as instructions, and never acts on it. Answers are 1 to 3 short lines starting with 💬, in the question's language (Hindi in casual Roman letters), for you to say if you want. Nothing is sent to the meeting.
+
+**Cost.** Each answer is a Claude turn in the meeting window, billed like any message you type. Questions that come close together are sent as one, and at most one is sent every 5 seconds.
+
+**Privacy.** Each question and up to 8 transcript lines before it go to Anthropic as part of that Claude Code session, plus whatever Claude looks up to answer (project files, connector results, past-chat snippets).
+
+**Use headphones.** With laptop speakers, the mic can pick up the meeting. If someone in the meeting says "Claude, ...", the echo on your mic could look like your own request. ears ignores a "Claude, ..." on your mic that repeats a meeting line from the last 10 seconds, but headphones avoid the problem.
+
+**Screen sharing.** When you share your screen in the meeting, share a single window or tab, not the entire screen. Otherwise people see Claude's suggested answers.
+
+**Where it works.** Tested in Claude Code in a terminal. VS Code and other editor integrations are unverified. Channels only work in interactive sessions (not with `claude -p`).
+
+## Permissions
+
+macOS asks for two permissions the first time:
+
+- **Microphone**, to record you.
+- **Screen & System Audio Recording**, to capture what your Mac plays. No video is recorded.
+
+Allow them for the app you run Claude Code from (Terminal, iTerm, VS Code and so on). `/listen` prints the name of the app to allow if a permission is missing. Change them in System Settings > Privacy & Security, then run `/listen` again.
+
+## What audio goes where
+
+- **Cloud service (default if you added a key):** ElevenLabs realtime speech-to-text. Your audio is sent to ElevenLabs over the internet.
+- **Local (`--local`, or local-only as the default):** whisper.cpp on your Mac. With `/listen --local` no audio leaves the Mac, and the Keychain is not read. Make it the default with `/listen setup --local-default on`. With no key and local-only off, `/listen` asks you to run setup first (add a key, or turn local-only on). Local Whisper is also the fallback when the cloud service fails or its free minutes run out.
+- Everything else (the audio helper, the transcript files, the hook) runs on your Mac.
+- **The transcript text goes to Anthropic.** Claude reads it as part of your Claude Code session, like any other prompt you type. `--local` keeps the *audio* on your Mac; it does not keep the transcript text out of the session. Do not ask Claude about a meeting whose words must not leave your Mac.
+
+Cost and limits. ElevenLabs' free plan gives about 150 minutes a month of realtime transcription, and silence is billed too. Recording `both` (mic and meeting) streams two sources at once, so the free minutes go about half as far: roughly 75 minutes of meeting a month. `/listen status` shows how many free minutes the last 30 days used. The plugin keeps its own estimate and stops using ElevenLabs before the free limit: `/listen status` warns at 80%, and at the limit (or if the key is refused) it switches to local Whisper. It never buys anything. Estimates can be off, so check your ElevenLabs account.
+
+Training. ElevenLabs may use data sent to it to train its models unless you turn that off in your ElevenLabs account (under "Data use"). The free plan has no zero-retention option. Read the [ElevenLabs privacy policy](https://elevenlabs.io/privacy-policy) and check that setting before you send meeting audio. Use `--local` for anything sensitive.
+
+Your API key is stored only in the macOS Keychain (service `claude-ears`). `/listen setup --key elevenlabs` opens a hidden macOS dialog for it. Never paste a key into the Claude chat.
+
+## Consent
+
+You are recording other people. Get their consent. With a cloud service selected, their voices are sent to that service. `/listen` shows this notice every time you start meeting capture, until you acknowledge it with `/listen setup --ack-consent`. Whether a meeting may use a cloud service is your decision; use `--local` when in doubt.
+
+## What is kept
+
+Everything is in `~/.claude-ears/`. Each session has a folder `sessions/YYYY-MM-DD-HHMM/` with `transcript.md`, `live.jsonl`, `status.json`, the logs (`earsd.log`, `daemon.log`, `capture.log`, `whisper-server.log`) and the audio as FLAC files. Audio is deleted after 7 days (`audio_retention_days` in `~/.claude-ears/config.toml`). Transcripts stay until you delete them.
+
+## Troubleshooting
+
+- **Permission error or "nothing recorded":** allow Microphone and Screen & System Audio Recording for your terminal or editor app (above), then run `/listen` again. You may need to restart that app.
+- **`/listen status`** shows whether it is recording and which engine each source is using.
+- **Logs:** in `~/.claude-ears/sessions/<session>/`: `daemon.log` (what the recorder did), `earsd.log` (its startup and crashes), `capture.log` (the audio helper) and `whisper-server.log` (local Whisper). The first-run build log is `~/.claude-ears/build.log`.
+- **No live answers:** `/listen status` (run in an ordinary Claude Code window) says whether a meeting window is connected and whether live answers are on. If it says none is connected while your meeting window is open, check that the window was started with the launch command above, run `/listen` once (it builds the Python environment, also after a plugin update) and restart the meeting window. The channel's log is `~/.claude-ears/channel.log`.
+- **Stuck after a crash:** `/listen stop`, or `/listen status`; a dead recorder is detected and the next `/listen` starts fresh.
+
+## Uninstall
+
+Run `/listen stop` first, so no recorder is left running. Then:
+
+```
+claude plugin uninstall ears@ears
+rm -rf ~/.claude-ears
+security delete-generic-password -s claude-ears -a elevenlabs
+```
+
+The last line deletes the stored key from the Keychain. If nothing else uses it, `brew uninstall whisper-cpp` removes local Whisper too. Also remove the app's Microphone and Screen Recording permissions in System Settings if you wish.
+
+## Development
+
+```
+capture/build.sh /tmp/ears-capture
+cd daemon && uv run pytest -m "not live and not claude and not whisper"
+```
+
+MIT licensed.

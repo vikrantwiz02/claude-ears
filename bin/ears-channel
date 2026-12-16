@@ -1,0 +1,38 @@
+#!/bin/bash
+# MCP server shim for live answers: run ears.channel with the venv python.
+# The plugin's MCP server starts in every Claude Code window; ears.channel stays inert
+# unless that window was started with the ears channel. `exec` keeps the parent chain
+# short (python's parent is Claude Code), which is how it tells.
+PY="${EARS_PYTHON:-${EARS_HOME:-$HOME/.claude-ears}/venv/bin/python}"
+
+idle() {
+    # No usable venv yet (run /listen once to build it): answer like an idle MCP server,
+    # with no channel and no tools, so Claude Code shows no "failed" server.
+    local line top id method ver
+    while IFS= read -r line || [ -n "$line" ]; do
+        # Top-level keys only: drop the outer braces, then nested objects innermost first,
+        # so an "id" inside params is never taken for the request id.
+        top="$(printf '%s' "$line" | sed -E -e 's/^[[:space:]]*\{//' -e 's/\}[[:space:]]*$//' \
+            -e ':a' -e 's/\{[^{}]*\}/_/g' -e 'ta')"
+        id="$(printf '%s' "$top" | sed -E -n 's/.*"id"[[:space:]]*:[[:space:]]*("[A-Za-z0-9_.:-]*"|-?[0-9]+).*/\1/p')"
+        [ -n "$id" ] || continue  # a notification
+        method="$(printf '%s' "$top" | sed -E -n 's/.*"method"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p')"
+        case "$method" in
+            "") ;;  # a response to something we never sent
+            initialize)
+                ver="$(printf '%s' "$line" | sed -E -n 's/.*"protocolVersion"[[:space:]]*:[[:space:]]*"([0-9A-Za-z.-]*)".*/\1/p')"
+                printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"%s","capabilities":{},"serverInfo":{"name":"ears","version":"0.1.0"}}}\n' \
+                    "$id" "${ver:-2025-06-18}" ;;
+            ping) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+            tools/list) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id" ;;
+            *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+        esac
+    done
+    exit 0
+}
+
+if [ -x "$PY" ] && "$PY" -I -c 'import importlib.util, sys; sys.exit(importlib.util.find_spec("ears.channel") is None)' 2>/dev/null; then
+    # -I: ignore cwd/PYTHONPATH/user site (cwd is the user's project). stdout is JSON-RPC.
+    exec "$PY" -I -m ears.channel
+fi
+idle

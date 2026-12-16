@@ -1,0 +1,599 @@
+import asyncio
+import base64
+import json
+import os
+from pathlib import Path
+
+import pytest
+import soundfile as sf
+import websockets
+
+from ears.providers import elevenlabs
+from ears.providers.base import Final, LiveProvider, ProviderError
+from ears.providers.elevenlabs import ElevenLabsLive, error_from_message, parse_message
+
+FIXTURES = Path(__file__).parent / "fixtures"
+MSGS = json.loads((FIXTURES / "elevenlabs_messages.json").read_text())
+SECRET = "sk-secret-key-123"
+
+
+def test_parse_final_message():
+    f = parse_message(MSGS["committed_with_timestamps"], t0=10.0)
+    assert f == Final(text="Hello world.", start=10.12, end=10.95, lang="en")
+    assert f.speaker is None
+
+
+def test_parse_keeps_two_letter_language():
+    f = parse_message(MSGS["committed_hindi_iso2"], t0=0.0)
+    assert f.lang == "hi" and f.text == "kal main aaunga"
+
+
+def test_parse_partial_returns_none():
+    assert parse_message(MSGS["partial"], 0.0) is None
+    assert parse_message(MSGS["session_started"], 0.0) is None
+    assert parse_message(MSGS["committed"], 0.0) is None  # timestamps variant carries the data
+    assert parse_message(MSGS["committed_empty"], 0.0) is None
+    assert parse_message(MSGS["auth_error"], 0.0) is None
+
+
+def test_auth_error_maps_to_auth():
+    e = error_from_message(MSGS["auth_error"])
+    assert isinstance(e, ProviderError) and e.kind == "auth"
+    assert error_from_message(MSGS["quota_exceeded"]).kind == "quota"
+    assert error_from_message(MSGS["rate_limited"]).kind == "other"
+    assert error_from_message(MSGS["transcriber_error"]).kind == "other"
+    assert error_from_message(MSGS["partial"]) is None
+
+
+def _chunks(pcm: bytes, n: int):
+    return [pcm[i : i + n] for i in range(0, len(pcm), n)]
+
+
+class FakeServer:
+    """Local websocket server standing in for ElevenLabs."""
+
+    def __init__(self, script):
+        self.script = script  # async fn(ws, received) -> None
+        self.received: list[dict] = []
+        self.headers = None
+        self.path = None
+
+    async def _handler(self, ws):
+        self.headers = ws.request.headers
+        self.path = ws.request.path
+        await self.script(ws, self.received)
+
+    async def __aenter__(self):
+        self.server = await websockets.serve(self._handler, "127.0.0.1", 0)
+        port = self.server.sockets[0].getsockname()[1]
+        self.url = f"ws://127.0.0.1:{port}/v1/speech-to-text/realtime"
+        return self
+
+    async def __aexit__(self, *a):
+        self.server.close()
+        await self.server.wait_closed()
+
+
+async def _collect(p):
+    out = []
+    try:
+        async for f in p.finals():
+            out.append(f)
+    except ProviderError as e:
+        out.append(e)
+    return out
+
+
+async def test_streams_chunks_and_yields_finals():
+    async def script(ws, received):
+        async for raw in ws:
+            m = json.loads(raw)
+            received.append(m)
+            if m.get("commit"):
+                await ws.send(json.dumps(MSGS["partial"]))
+                await ws.send(json.dumps(MSGS["committed"]))
+                await ws.send(json.dumps(MSGS["committed_with_timestamps"]))
+                await ws.close()
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        _as_protocol: LiveProvider = p
+        assert p.name == "elevenlabs"
+        await p.start(["en", "hi"])
+        pcm = b"\x01\x00" * 16000  # 1 s -> ten 100 ms chunks
+        await p.send(pcm, 5.0)
+        await p.close()
+        got = await asyncio.wait_for(_collect(p), 5)
+    assert srv.headers["xi-api-key"] == SECRET
+    audio = [m for m in srv.received if m["audio_base_64"]]
+    assert len(audio) == 10
+    assert all(len(base64.b64decode(m["audio_base_64"])) == 3200 for m in audio)
+    assert all(m["message_type"] == "input_audio_chunk" and m["sample_rate"] == 16000 for m in audio)
+    assert "model_id=scribe_v3_live" in srv.path and "commit_strategy=vad" in srv.path
+    assert "include_timestamps=true" in srv.path
+    assert got == [Final(text="Hello world.", start=5.12, end=5.95, lang="en")]
+
+
+async def test_t0_is_first_chunk_time():
+    async def script(ws, received):
+        async for raw in ws:
+            if json.loads(raw).get("commit"):
+                await ws.send(json.dumps(MSGS["committed_with_timestamps"]))
+                await ws.close()
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x00\x00" * 1600, 7.0)
+        await p.send(b"\x00\x00" * 1600, 7.1)
+        await p.close()
+        got = await asyncio.wait_for(_collect(p), 5)
+    assert got[0].start == pytest.approx(7.12)
+
+
+async def test_error_message_surfaces_through_finals_and_ends():
+    async def script(ws, received):
+        await ws.recv()
+        await ws.send(json.dumps(MSGS["quota_exceeded"]))
+        await ws.close()
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x00\x00" * 3200, 0.0)  # 2 chunks; the last is held back
+        got = await asyncio.wait_for(_collect(p), 5)
+        await p.close()
+    assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "quota"
+    assert SECRET not in str(got[0])
+
+
+async def test_unexpected_disconnect_is_network_error():
+    async def script(ws, received):
+        await ws.recv()
+        await ws.close(code=1011)
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x00\x00" * 3200, 0.0)  # 2 chunks; the last is held back
+        got = await asyncio.wait_for(_collect(p), 5)
+        await p.close()
+    assert isinstance(got[0], ProviderError) and got[0].kind == "network"
+
+
+async def test_http_401_on_connect_is_auth_without_key_in_message():
+    async def process_request(connection, request):
+        return connection.respond(401, "nope\n")
+
+    server = await websockets.serve(
+        lambda ws: None, "127.0.0.1", 0, process_request=process_request
+    )
+    try:
+        port = server.sockets[0].getsockname()[1]
+        p = ElevenLabsLive(SECRET, url=f"ws://127.0.0.1:{port}/x")
+        with pytest.raises(ProviderError) as ei:
+            await p.start([])
+        assert ei.value.kind == "auth" and SECRET not in str(ei.value)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_connection_refused_is_network():
+    p = ElevenLabsLive(SECRET, url="ws://127.0.0.1:1/x")
+    with pytest.raises(ProviderError) as ei:
+        await p.start([])
+    assert ei.value.kind == "network"
+
+
+async def test_clean_close_mid_stream_is_network_error():
+    async def script(ws, received):
+        await ws.recv()
+        await ws.close(code=1000)
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x00\x00" * 3200, 0.0)  # 2 chunks; the last is held back
+        got = await asyncio.wait_for(_collect(p), 5)
+        await p.close()
+    assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
+
+
+async def test_drop_right_after_commit_is_network_error():
+    async def script(ws, received):
+        async for raw in ws:
+            if json.loads(raw).get("commit"):
+                await ws.close(code=1000)  # no committed transcript came back
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 8000, 0.0)
+        await p.close()
+        got = await asyncio.wait_for(_collect(p), 5)
+    assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
+
+
+async def test_drop_before_commit_is_network_error():
+    async def script(ws, received):
+        await ws.recv()
+        await ws.close(code=1011)
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 8000, 0.0)
+        await asyncio.sleep(0.3)  # let the drop land before close() commits
+        await p.close()
+        got = await asyncio.wait_for(_collect(p), 5)
+    assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
+
+
+async def test_send_after_close_raises():
+    async def script(ws, received):
+        await ws.wait_closed()
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.close()
+        with pytest.raises(ProviderError):
+            await p.send(b"\x00\x00" * 1600, 0.0)
+
+
+async def test_send_raises_stored_error_after_failure():
+    async def script(ws, received):
+        await ws.recv()
+        await ws.send(json.dumps(MSGS["quota_exceeded"]))
+        await ws.wait_closed()  # stays open: the client must hang up itself
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x00\x00" * 3200, 0.0)
+        got = await asyncio.wait_for(_collect(p), 5)
+        assert got[0].kind == "quota"
+        with pytest.raises(ProviderError) as ei:
+            await p.send(b"\x00\x00" * 1600, 1.0)
+        assert ei.value.kind == "quota"
+        await p.close()
+
+
+async def test_close_does_not_wait_on_a_server_that_stays_open():
+    async def script(ws, received):
+        async for raw in ws:
+            if json.loads(raw).get("commit"):
+                await ws.send(json.dumps(MSGS["committed"]))
+                await ws.send(json.dumps(MSGS["committed_with_timestamps"]))
+                await ws.wait_closed()  # never closes by itself
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 8000, 2.0)
+        loop = asyncio.get_running_loop()
+        t = loop.time()
+        await p.close()
+        assert loop.time() - t < 4
+        got = await asyncio.wait_for(_collect(p), 5)
+    assert got == [Final(text="Hello world.", start=2.12, end=2.95, lang="en")]
+
+
+async def test_close_with_silent_open_server_returns_within_idle_window():
+    async def script(ws, received):
+        async for raw in ws:
+            pass
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 8000, 0.0)
+        loop = asyncio.get_running_loop()
+        t = loop.time()
+        await p.close()
+        assert loop.time() - t < 4
+        assert await asyncio.wait_for(_collect(p), 5) == []
+
+
+async def test_final_commit_rides_a_real_chunk():
+    async def script(ws, received):
+        async for raw in ws:
+            m = json.loads(raw)
+            received.append(m)
+            if m["commit"]:
+                await ws.close()
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 2000, 0.0)  # 4000 B: one full chunk plus 800 B
+        await p.close()
+    assert [len(base64.b64decode(m["audio_base_64"])) for m in srv.received] == [3200, 800]
+    assert [m["commit"] for m in srv.received] == [False, True]
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.close()  # nothing buffered: 100 ms of silence carries the commit
+    assert len(srv.received) == 1 and srv.received[0]["commit"] is True
+    assert len(base64.b64decode(srv.received[0]["audio_base_64"])) == 3200
+
+
+def _wavs(name: str) -> bytes:
+    data, sr = sf.read(FIXTURES / name, dtype="int16")
+    assert sr == 16000
+    return data.tobytes()
+
+
+def _words(s: str) -> list[str]:
+    import re
+
+    return re.sub(r"[^\w\s]", "", s.lower()).split()
+
+
+async def _stream_live(key: str, pcm: bytes, t_start: float, hints: list[str]):
+    p = ElevenLabsLive(key)
+    await p.start(hints)
+    task = asyncio.create_task(_collect(p))
+    t = t_start
+    for chunk in _chunks(pcm, 3200):
+        await p.send(chunk, t)
+        t += len(chunk) / 32000
+        await asyncio.sleep(0.1)
+    await p.close()
+    got = await asyncio.wait_for(task, 30)
+    assert not any(isinstance(g, ProviderError) for g in got), got
+    return got
+
+
+def _key():
+    key = os.environ.get("EARS_TEST_ELEVENLABS_KEY")
+    if not key:
+        pytest.skip("EARS_TEST_ELEVENLABS_KEY not set")
+    return key
+
+
+@pytest.mark.live
+async def test_live_roundtrip():
+    import difflib
+
+    got = await _stream_live(_key(), _wavs("en.wav"), 0.0, ["en"])
+    expected = _words((FIXTURES / "en.txt").read_text())
+    heard = _words(" ".join(g.text for g in got))
+    sm = difflib.SequenceMatcher(None, expected, heard)
+    wrong = max(len(expected), len(heard)) - sum(b.size for b in sm.get_matching_blocks())
+    assert wrong <= 1, (expected, heard)
+
+
+@pytest.mark.live
+@pytest.mark.parametrize("name,lang", [("hi.wav", "hi"), ("ja.wav", "ja")])
+async def test_live_hindi_and_japanese(name, lang):
+    got = await _stream_live(_key(), _wavs(name), 0.0, ["en", "hi", "ja"])
+    assert got and all(g.text.strip() for g in got)
+    assert any(g.lang == lang for g in got), [(g.lang, g.text) for g in got]
+
+
+@pytest.mark.live
+async def test_live_timestamps_are_offset_by_t0():
+    silence = b"\x00\x00" * 16000 * 4
+    en = _wavs("en.wav")
+    t_start = 100.0
+    got = await _stream_live(_key(), en + silence + en, t_start, ["en"])
+    total = (2 * len(en) + len(silence)) / 32000
+    assert len(got) >= 2, got
+    assert all(t_start <= g.start <= g.end <= t_start + total + 2 for g in got), got
+    assert got[-1].start > t_start + len(en) / 32000, got
+    assert [g.start for g in got] == sorted(g.start for g in got)
+
+
+# --- diarization (message shapes from the ElevenLabs realtime diarization guide,
+# https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/diarization,
+# checked 2026-12-16; hand-built, not captured live) ----------------------------
+
+from ears.providers import elevenlabs as el  # noqa: E402
+
+
+def _ts(text, idx=None, start=0.1, end=0.9):
+    m = {"message_type": "committed_transcript_with_timestamps", "text": text,
+         "language_code": "eng",
+         "words": [{"text": text, "start": start, "end": end, "type": "word"}]}
+    if idx is not None:
+        m["segment_index"] = idx
+    return m
+
+
+def _plain(text, idx):
+    return {"message_type": "committed_transcript", "text": text, "segment_index": idx}
+
+
+def _diar(idx, *speakers):
+    return {"message_type": "diarized_transcript", "segment_index": idx, "text": "x",
+            "words": [{"text": f"w{i}", "speaker_id": s} for i, s in enumerate(speakers)]}
+
+
+def _merge(a, b):
+    return {"message_type": "speakers_merged", "from_speaker_id": a, "to_speaker_id": b}
+
+
+def _speakers(got):
+    return [(f.text, f.speaker) for f in got]
+
+
+async def _run_script(msgs, diarize=True, monkeypatch=None):
+    async def script(ws, received):
+        async for raw in ws:
+            if json.loads(raw).get("commit"):
+                for m in msgs:
+                    await ws.send(json.dumps(m))
+                await ws.close()
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        p.diarize = diarize
+        await p.start(["en"])
+        await p.send(b"\x00\x00" * 1600, 0.0)
+        await p.close()
+        got = await asyncio.wait_for(_collect(p), 5)
+    return srv, got
+
+
+async def test_diarize_off_by_default_and_not_in_url():
+    srv, got = await _run_script([MSGS["committed_with_timestamps"]], diarize=False)
+    assert "diarize" not in srv.path
+    assert got[0].speaker is None
+    assert ElevenLabsLive(SECRET).diarize is False
+
+
+async def test_diarized_segment_gets_majority_speaker():
+    msgs = [_plain("Hello.", 0), _ts("Hello.", 0),
+            _diar(0, "speaker_0", "speaker_1", "speaker_0")]
+    srv, got = await _run_script(msgs)
+    assert "diarize=true" in srv.path
+    assert _speakers(got) == [("Hello.", "speaker_0")]
+
+
+async def test_speakers_merged_relabels_later_segments():
+    msgs = [_ts("one", 0), _diar(0, "speaker_1"), _merge("speaker_1", "speaker_0"),
+            _ts("two", 1), _diar(1, "speaker_1", None)]
+    _, got = await _run_script(msgs)
+    assert _speakers(got) == [("one", "speaker_1"), ("two", "speaker_0")]
+
+
+async def test_timestamped_message_without_index_uses_plain_commit_index():
+    msgs = [_plain("one", 0), _ts("one"), _plain("", 1), _ts(""), _plain("two", 2), _ts("two"),
+            _diar(0, "speaker_0"), _diar(1), _diar(2, "speaker_3")]
+    _, got = await _run_script(msgs)
+    assert _speakers(got) == [("one", "speaker_0"), ("two", "speaker_3")]
+
+
+async def test_unresolved_speaker_and_missing_diarized_message_still_yield_final():
+    msgs = [_ts("one", 0), _diar(0, None, None), _ts("two", 1)]  # no diarized for 1
+    _, got = await _run_script(msgs)
+    assert _speakers(got) == [("one", None), ("two", None)]
+
+
+def test_diarizer_early_arrival_and_timeout():
+    d = el._Diarizer(wait=2.0)
+    assert d.diarized(_diar(0, "speaker_2")) == []  # before its commit
+    f0 = el.parse_message(_ts("a", 0), 0.0)
+    assert [f.speaker for f in d.committed(_ts("a", 0), f0, now=10.0)] == ["speaker_2"]
+    f1 = el.parse_message(_ts("b", 1), 0.0)
+    assert d.committed(_ts("b", 1), f1, now=10.0) == []
+    assert d.due(11.0) == []
+    late = d.due(12.5)
+    assert [(f.text, f.speaker) for f in late] == [("b", None)]
+    assert d.diarized(_diar(1, "speaker_0")) == []  # already sent without a speaker
+    assert d.drain() == []
+
+
+# --- speaker runs: one final per contiguous speaker (real ElevenLabs messages) --
+
+REAL_DIARIZED = json.loads((FIXTURES / "elevenlabs_diarized_two_speakers.json").read_text())
+
+
+async def test_real_two_speaker_segment_splits_into_three_lines():
+    """Captured live: A, 0.5 s, B, 0.5 s, A came back as ONE committed segment.
+    Order: committed_transcript, diarized_transcript, then the timestamped one
+    (no segment_index; its words have speaker_id null)."""
+    msgs = [m for m in REAL_DIARIZED if m["message_type"] != "session_started"]
+    _, got = await _run_script(msgs)
+    assert [f.speaker for f in got] == ["speaker_0", "speaker_1", "speaker_0"]
+    assert [f.text for f in got] == [
+        "Hi, everyone. I finished the login page yesterday and it is ready for review.",
+        "Thanks. I will review it this afternoon and send comments by Friday.",
+        "Great. Then we can ship it on Monday.",
+    ]
+    assert got[0].start == pytest.approx(0.04) and got[0].end == pytest.approx(4.22)
+    assert got[1].start == pytest.approx(5.0) and got[1].end == pytest.approx(9.12)
+    assert got[2].start == pytest.approx(9.86)
+    assert all(a.end <= b.start for a, b in zip(got, got[1:]))
+    assert all(f.start < f.end and f.lang == "en" for f in got)
+
+
+def _w(text, start, end, sid=None, kind="word"):
+    return {"text": text, "start": start, "end": end, "type": kind, "speaker_id": sid}
+
+
+def _tsw(words, idx=0, text="x"):
+    return {"message_type": "committed_transcript_with_timestamps", "text": text,
+            "language_code": "en", "segment_index": idx, "words": words}
+
+
+def test_speaker_ids_on_timestamped_words_split_without_waiting():
+    d = el._Diarizer(wait=2.0)
+    msg = _tsw([_w("one.", 0.0, 0.5, "speaker_0"), _w(" ", 0.5, 0.6, "speaker_0", "spacing"),
+                _w("two.", 1.0, 1.5, "speaker_1")], text="one. two.")
+    got = d.committed(msg, el.parse_message(msg, 10.0), now=0.0, t0=10.0)
+    assert [(f.text, f.speaker, f.start, f.end) for f in got] == [
+        ("one.", "speaker_0", 10.0, 10.5), ("two.", "speaker_1", 11.0, 11.5)]
+    assert d.held == {}
+
+
+def test_null_speaker_words_join_neighbouring_run():
+    d = el._Diarizer()
+    msg = _tsw([_w("a", 0, 1, None), _w("b", 1, 2, "speaker_0"), _w("c", 2, 3, None),
+                _w("d", 3, 4, "speaker_1"), _w("e", 4, 5, None)], text="a b c d e")
+    got = d.committed(msg, el.parse_message(msg, 0.0), now=0.0)
+    assert [(f.text, f.speaker) for f in got] == [("abc", "speaker_0"), ("de", "speaker_1")]
+
+
+def test_diarized_words_matched_by_time_when_lists_differ():
+    d = el._Diarizer()
+    ts = _tsw([_w("one", 0.0, 0.4), _w(" ", 0.4, 0.5, kind="spacing"), _w("two", 2.0, 2.4)],
+              text="one two")
+    diar = {"message_type": "diarized_transcript", "segment_index": 0,
+            "words": [_w("one", 0.02, 0.38, "speaker_3"), _w("two", 2.05, 2.4, "speaker_4")]}
+    assert d.committed(ts, el.parse_message(ts, 0.0), now=0.0) == []
+    got = d.diarized(diar)
+    assert [(f.text, f.speaker) for f in got] == [("one", "speaker_3"), ("two", "speaker_4")]
+
+
+def test_merge_applies_to_split_runs():
+    d = el._Diarizer()
+    d.merged({"message_type": "speakers_merged", "from_speaker_id": "speaker_1",
+              "to_speaker_id": "speaker_0"})
+    msg = _tsw([_w("a", 0, 1, "speaker_0"), _w(" ", 1, 1.1, "speaker_0", "spacing"),
+                _w("b", 2, 3, "speaker_1")], text="a b")
+    got = d.committed(msg, el.parse_message(msg, 0.0), now=0.0)
+    assert [(f.text, f.speaker) for f in got] == [("a b", "speaker_0")]
+
+
+# --- diarize refused: the error says so, so the daemon can retry without it ------
+
+
+async def test_http_400_with_diarize_marks_refusal():
+    async def process_request(connection, request):
+        if "diarize=true" in request.path:
+            return connection.respond(400, "bad param\n")
+        return None
+
+    server = await websockets.serve(lambda ws: None, "127.0.0.1", 0,
+                                    process_request=process_request)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        p = ElevenLabsLive(SECRET, url=f"ws://127.0.0.1:{port}/x")
+        p.diarize = True
+        with pytest.raises(ProviderError) as ei:
+            await p.start([])
+        assert ei.value.kind == "other" and getattr(ei.value, "diarize_refused", False)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_invalid_request_before_first_final_marks_refusal():
+    async def script(ws, received):
+        await ws.send(json.dumps({"message_type": "invalid_request",
+                                  "error": "diarize not supported"}))
+        await ws.close()
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        p.diarize = True
+        await p.start([])
+        got = await asyncio.wait_for(_collect(p), 5)
+        with pytest.raises(ProviderError) as ei:
+            await p.send(b"\x00\x00" * 1600, 0.0)
+    assert getattr(got[-1], "diarize_refused", False)
+    assert getattr(ei.value, "diarize_refused", False)  # kept when send() re-raises it

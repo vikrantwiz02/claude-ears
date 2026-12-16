@@ -1,0 +1,14 @@
+{
+  "name": "ears",
+  "description": "Live meeting transcripts for Claude Code.",
+  "owner": {
+    "name": "Vikrant Kumar"
+  },
+  "plugins": [
+    {
+      "name": "ears",
+      "source": "./",
+      "description": "Live meeting transcript for Claude Code: mic and system audio, English, Hindi and Japanese."
+    }
+  ]
+}

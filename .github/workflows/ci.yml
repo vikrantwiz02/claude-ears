@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-14 # Apple Silicon
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build ears-capture
+        run: capture/build.sh "$RUNNER_TEMP/ears-capture"
+
+      - name: Swift self-test
+        run: |
+          swiftc capture/Frame.swift capture/Resample.swift capture/tests/main.swift -o "$RUNNER_TEMP/ears-selftest"
+          "$RUNNER_TEMP/ears-selftest"
+
+      - name: Python tests
+        working-directory: daemon
+        env:
+          EARS_HOOK_BUDGET_MS: "150" # shared runners are slower than a Mac; locally the budget is 50 ms
+        run: uv run pytest -m "not live and not claude and not whisper"

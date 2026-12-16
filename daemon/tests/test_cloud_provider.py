@@ -597,3 +597,228 @@ async def test_invalid_request_before_first_final_marks_refusal():
             await p.send(b"\x00\x00" * 1600, 0.0)
     assert getattr(got[-1], "diarize_refused", False)
     assert getattr(ei.value, "diarize_refused", False)  # kept when send() re-raises it
+
+
+# --- speech-only sending (0.2.1): time map, idle close, lazy reconnect ------------
+# The daemon sends only audio with speech, so the audio one connection gets is a
+# series of runs with gaps between them. Word times count only audio sent; the
+# server closes a socket after 15 s without client messages (ElevenLabs "Keeping
+# the connection alive during silence"; keepalives need audio to keep flowing).
+
+
+def test_time_map_contiguous_and_runs():
+    m = el.TimeMap()
+    m.add(10.0, 32000)  # 1 s at session 10
+    m.add(11.0, 16000)  # contiguous: same run
+    m.add(100.0, 32000)  # a new run after a gap
+    assert m.to_session(0.0) == pytest.approx(10.0)
+    assert m.to_session(1.2) == pytest.approx(11.2)
+    assert m.to_session(1.5) == pytest.approx(100.0)  # start of run 2
+    assert m.to_session(1.5, end=True) == pytest.approx(11.5)  # end of run 1
+    assert m.to_session(2.25) == pytest.approx(100.75)
+    assert m.to_session(-0.1) == pytest.approx(9.9)
+    assert m.sent_s == pytest.approx(2.5)
+
+
+def test_time_map_empty_is_identity():
+    assert el.TimeMap().to_session(3.0) == 3.0
+
+
+def _tsmsg(*words, text=None):
+    """Timestamped commit with (text, start, end) words in sent-audio seconds."""
+    ws = []
+    for i, (w, a, b) in enumerate(words):
+        if i:
+            ws.append({"text": " ", "start": a, "end": a, "type": "spacing"})
+        ws.append({"text": w, "start": a, "end": b, "type": "word"})
+    return {"message_type": "committed_transcript_with_timestamps", "language_code": "eng",
+            "text": text or " ".join(w for w, _, _ in words), "words": ws}
+
+
+def test_parse_message_maps_times_through_runs():
+    m = el.TimeMap()
+    m.add(10.0, 32000)
+    m.add(100.0, 32000)
+    f = parse_message(_tsmsg(("late", 0.8, 0.95), ("again", 1.1, 1.4)), m)
+    assert (f.start, f.end) == (pytest.approx(10.8), pytest.approx(100.4))
+    f = parse_message(_tsmsg(("one", 0.2, 1.0)), m)  # ends exactly at the run boundary
+    assert (f.start, f.end) == (pytest.approx(10.2), pytest.approx(11.0))
+
+
+async def test_runs_with_gaps_get_session_times():
+    async def script(ws, received):
+        async for raw in ws:
+            m = json.loads(raw)
+            received.append(m)
+            if m.get("commit"):
+                await ws.send(json.dumps(_tsmsg(("first", 0.2, 0.6))))
+                await ws.send(json.dumps(_tsmsg(("straddles", 0.9, 1.3))))
+                await ws.send(json.dumps(_tsmsg(("second", 1.5, 1.9))))
+                await ws.close()
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 16000, 10.0)  # sent 0-1 s
+        await p.send(b"\x01\x00" * 16000, 300.0)  # sent 1-2 s, after a gated gap
+        await p.close()
+        got = await asyncio.wait_for(_collect(p), 5)
+    assert [(f.text, round(f.start, 3), round(f.end, 3)) for f in got] == [
+        ("first", 10.2, 10.6), ("straddles", 10.9, 300.3), ("second", 300.5, 300.9)]
+    sent = sum(len(base64.b64decode(m["audio_base_64"])) for m in srv.received)
+    assert sent == 2 * 32000  # every byte went out once, the commit rides the last one
+
+
+class IdleServer:
+    """Stands in for ElevenLabs' idle timeout: closes a connection `idle` s after
+    the last client message, after answering the audio it got (one final per
+    connection, word at 0.1-0.4 s of that connection's audio)."""
+
+    def __init__(self, idle=0.3, partial_text="", farewell=None, refuse_after=None):
+        self.idle = idle
+        self.partial_text = partial_text
+        self.farewell = farewell  # message sent just before the idle close
+        self.refuse_after = refuse_after  # connections accepted before refusing more
+        self.connections = 0
+        self.paths: list[str] = []
+        self.audio: list[int] = []  # bytes received per connection
+
+    async def handler(self, ws):
+        self.connections += 1
+        n = self.connections
+        self.paths.append(ws.request.path)
+        self.audio.append(0)
+        answered = False
+        while True:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), self.idle)
+            except (TimeoutError, asyncio.TimeoutError):
+                if self.farewell is not None:
+                    await ws.send(json.dumps(self.farewell))
+                await ws.close(code=1000)
+                return
+            except websockets.ConnectionClosed:
+                return
+            m = json.loads(raw)
+            self.audio[-1] += len(base64.b64decode(m["audio_base_64"]))
+            if self.partial_text:
+                await ws.send(json.dumps({"message_type": "partial_transcript",
+                                          "text": self.partial_text}))
+            elif not answered:
+                answered = True
+                msg = _tsmsg((f"conn{n}", 0.1, 0.4))
+                msg["words"][0]["speaker_id"] = "speaker_0"
+                await ws.send(json.dumps(msg))
+            if m.get("commit"):
+                await ws.close()
+                return
+
+    async def __aenter__(self):
+        async def process_request(connection, request):
+            if self.refuse_after is not None and self.connections >= self.refuse_after:
+                return connection.respond(503, "busy\n")
+            return None
+
+        self.server = await websockets.serve(self.handler, "127.0.0.1", 0,
+                                             process_request=process_request)
+        port = self.server.sockets[0].getsockname()[1]
+        self.url = f"ws://127.0.0.1:{port}/v1/speech-to-text/realtime"
+        return self
+
+    async def __aexit__(self, *a):
+        self.server.close()
+        await self.server.wait_closed()
+
+
+@pytest.fixture
+def short_idle(monkeypatch):
+    monkeypatch.setattr(el, "IDLE_CLOSE_S", 0.2)
+
+
+@pytest.mark.parametrize("farewell", [None, {"message_type": "insufficient_audio_activity",
+                                              "error": "not enough audio"}])
+async def test_idle_close_is_normal_and_next_send_reconnects(short_idle, farewell):
+    async with IdleServer(idle=0.3, farewell=farewell) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start(["en"])
+        collect = asyncio.create_task(_collect(p))
+        await p.send(b"\x01\x00" * 16000, 5.0)
+        await asyncio.sleep(0.8)  # gated: nothing sent; the server hangs up
+        assert srv.connections == 1
+        await p.send(b"\x01\x00" * 16000, 60.0)  # speech again
+        await p.close()
+        got = await asyncio.wait_for(collect, 5)
+    assert srv.connections == 2
+    assert not any(isinstance(g, ProviderError) for g in got), got
+    assert [(f.text, round(f.start, 3)) for f in got] == [("conn1", 5.1), ("conn2", 60.1)]
+    assert srv.audio[1] == 32000  # the second run went out whole on the new socket
+    assert srv.paths[0] == srv.paths[1]  # same session options
+
+
+async def test_idle_close_with_unfinished_speech_is_network_error(short_idle):
+    async with IdleServer(idle=0.3, partial_text="half a sente") as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        got = await asyncio.wait_for(_collect(p), 5)
+        await p.close()
+    assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
+
+
+async def test_close_after_idle_close_ends_finals_without_reconnecting(short_idle):
+    async with IdleServer(idle=0.3) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        collect = asyncio.create_task(_collect(p))
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        await asyncio.sleep(0.8)
+        await p.close()
+        got = await asyncio.wait_for(collect, 5)
+    assert srv.connections == 1
+    assert [f.text for f in got] == ["conn1"]
+
+
+async def test_reconnect_failure_is_raised_by_send(short_idle):
+    async with IdleServer(idle=0.3, refuse_after=1) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        collect = asyncio.create_task(_collect(p))
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        await asyncio.sleep(0.8)
+        with pytest.raises(ProviderError) as ei:
+            await p.send(b"\x01\x00" * 16000, 30.0)
+        assert ei.value.kind == "other"  # HTTP 503
+        await p.close()
+        got = await asyncio.wait_for(collect, 5)
+    assert [g.text for g in got if isinstance(g, Final)] == ["conn1"]
+
+
+async def test_speaker_ids_are_per_connection(short_idle):
+    async with IdleServer(idle=0.3) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        p.diarize = True
+        await p.start([])
+        collect = asyncio.create_task(_collect(p))
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        await asyncio.sleep(0.8)
+        await p.send(b"\x01\x00" * 16000, 40.0)
+        await p.close()
+        got = await asyncio.wait_for(collect, 5)
+    assert "diarize=true" in srv.paths[1]
+    a, b = [f.speaker for f in got]
+    assert a == "speaker_0" and b != a and b.startswith("speaker_0")  # a new session's ids
+
+
+async def test_busy_stream_close_is_still_a_failure(short_idle):
+    """A socket that ends while audio is flowing is not an idle close."""
+    async def script(ws, received):
+        await ws.recv()
+        await ws.close(code=1000)
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x00\x00" * 3200, 0.0)
+        got = await asyncio.wait_for(_collect(p), 5)
+        await p.close()
+    assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"

@@ -51,6 +51,12 @@ WATCH_EVERY = 0.25  # s between checks for a quiet socket
 # gate cut its last few ms), not to speech after the gated gap.
 BOUNDARY_SLACK_S = 0.3
 WORD_TIME_SLACK_S = 0.5  # word time past the audio sent on its socket: log it
+# A healthy socket answers speech with partials every 0.2-0.4 s and commits about
+# 1.5 s into silence (seen live), so it never leaves more than about 2.5 s of sent
+# audio unanswered (pre-roll plus hangover of a run with no words). More than this
+# and the service may never have heard it: hanging up quietly, or taking its close
+# as idle, would lose that speech, so it is a network error (the daemon replays).
+UNANSWERED_MAX_S = 3.5
 
 # ElevenLabs returns ISO 639-3 codes for batch; we store ISO 639-1 where one exists.
 _ISO3_TO_ISO1 = {
@@ -374,6 +380,8 @@ class _Conn:
         self.idle_closed = False  # ended while quiet (by the service, or retired by us)
         self.retired = False  # we hung up because it was quiet
         self.late_warned = False  # logged a word time past the audio sent
+        self.sent_at_rx = 0.0  # tmap.sent_s when the service last sent us anything
+        self.closer: asyncio.Task | None = None
 
 
 class ElevenLabsLive:
@@ -463,7 +471,25 @@ class ElevenLabsLive:
                 for f in conn.diar.due(loop.time()):
                     await self._emit(conn, f)
             if self._quiet_for(conn) >= RETIRE_S and not conn.open_text and not self._closing:
-                await self._retire(conn)
+                if not await self._unheard(conn):
+                    await self._retire(conn)
+
+    def _unanswered(self, conn: _Conn) -> float:
+        """Seconds of audio sent since the service last sent us anything."""
+        return conn.tmap.sent_s - conn.sent_at_rx
+
+    async def _unheard(self, conn: _Conn) -> bool:
+        """A quiet socket with too much audio unanswered: report it as lost (the
+        daemon replays from its last final) and hang up. True if so."""
+        if conn.idle_closed or conn.ws.close_code is not None or self._error is not None:
+            return self._error is not None
+        lost = self._unanswered(conn)
+        if lost <= UNANSWERED_MAX_S:
+            return False
+        self._fail(ProviderError(f"elevenlabs did not answer the last {lost:.1f} s of audio",
+                                 kind="network"))
+        conn.closer = asyncio.create_task(conn.ws.close())  # the reader then ends
+        return True
 
     def _quiet_for(self, conn: _Conn) -> float:
         return asyncio.get_running_loop().time() - conn.last_sent
@@ -489,7 +515,8 @@ class ElevenLabsLive:
         """The service's idle timeout as seen live: a clean 1000 close after we sent
         nothing for IDLE_CLOSE_S, with no speech left uncommitted."""
         return (conn is self._conn and not self._closing and not conn.open_text
-                and conn.ws.close_code == 1000 and self._quiet_for(conn) >= IDLE_CLOSE_S)
+                and conn.ws.close_code == 1000 and self._quiet_for(conn) >= IDLE_CLOSE_S
+                and self._unanswered(conn) <= UNANSWERED_MAX_S)
 
     def _fail(self, err: ProviderError) -> None:
         if self._error is None:
@@ -508,6 +535,7 @@ class ElevenLabsLive:
         try:
             async for raw in conn.ws:
                 self._last_rx = loop.time()
+                conn.sent_at_rx = conn.tmap.sent_s
                 try:
                     msg = json.loads(raw)
                 except ValueError:
@@ -518,7 +546,8 @@ class ElevenLabsLive:
                 err = error_from_message(msg)
                 if err is not None:
                     if conn.retired:
-                        return  # we hung up; whatever it says now changes nothing
+                        idle = True  # we hung up; whatever it says now changes nothing
+                        return
                     if self.diarize and mtype == "invalid_request" and not self._emitted:
                         err.diarize_refused = True  # the daemon retries without speaker labels
                     self._fail(err)
@@ -635,7 +664,7 @@ class ElevenLabsLive:
         conn = self._conn
         assert conn is not None, "start() first"
         if (not conn.idle_closed and conn.ws.close_code is None and not conn.open_text
-                and self._quiet_for(conn) >= RETIRE_S):
+                and self._quiet_for(conn) >= RETIRE_S and not await self._unheard(conn)):
             await self._retire(conn)  # never start speech on a socket about to close
         if not conn.idle_closed and conn.ws.close_code is not None and conn.reader is not None:
             # the socket just ended and the reader has not looked yet: let it decide
@@ -690,7 +719,8 @@ class ElevenLabsLive:
                 # already ending: let the reader judge it (a clean idle close is
                 # fine; anything else is an error) before we stop listening
                 await asyncio.wait({conn.reader}, timeout=2)
-            elif not conn.open_text and self._quiet_for(conn) >= RETIRE_S:
+            elif (not conn.open_text and self._quiet_for(conn) >= RETIRE_S
+                  and not await self._unheard(conn)):
                 await self._retire(conn)  # nothing left to commit
         self._closing = True
         if conn is not None and not conn.idle_closed:

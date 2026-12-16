@@ -953,6 +953,108 @@ def test_word_end_just_past_a_run_boundary_stays_in_its_run():
     assert (f.start, f.end) == (pytest.approx(10.7), pytest.approx(300.8))
 
 
+class DeafServer:
+    """Takes audio and never answers (a dead link where the bytes still go out);
+    optionally closes cleanly with 1000 once the client has been quiet `idle` s."""
+
+    def __init__(self, idle=None):
+        self.idle = idle
+
+    async def handler(self, ws):
+        while True:
+            try:
+                await asyncio.wait_for(ws.recv(), self.idle)
+            except (TimeoutError, asyncio.TimeoutError):
+                await ws.close(code=1000)
+                return
+            except websockets.ConnectionClosed:
+                return
+
+    async def __aenter__(self):
+        self.server = await websockets.serve(self.handler, "127.0.0.1", 0)
+        port = self.server.sockets[0].getsockname()[1]
+        self.url = f"ws://127.0.0.1:{port}/v1/speech-to-text/realtime"
+        return self
+
+    async def __aexit__(self, *a):
+        self.server.close()
+        await self.server.wait_closed()
+
+
+async def test_unanswered_audio_is_not_retired_quietly(fast_retire):
+    """5 s of audio and not one message back: the service may never have heard it.
+    Retiring would lose it; it must be an error so the daemon replays."""
+    async with DeafServer() as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 16000 * 5, 0.0)
+        got = await asyncio.wait_for(_collect(p), 5)
+        assert not p._conn.retired
+        await p.close()
+    assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
+
+
+async def test_send_after_unanswered_audio_raises(fast_retire, monkeypatch):
+    monkeypatch.setattr(el, "WATCH_EVERY", 60.0)  # only send() notices
+    async with DeafServer() as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 16000 * 5, 0.0)
+        await asyncio.sleep(0.5)
+        with pytest.raises(ProviderError) as ei:
+            await p.send(b"\x01\x00" * 16000, 30.0)
+        assert ei.value.kind == "network"
+        await p.close()
+
+
+async def test_clean_close_after_unanswered_audio_is_an_error(short_idle):
+    async with DeafServer(idle=0.3) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        await p.send(b"\x01\x00" * 16000 * 5, 0.0)
+        got = await asyncio.wait_for(_collect(p), 5)
+        await p.close()
+    assert len(got) == 1 and isinstance(got[0], ProviderError) and got[0].kind == "network"
+
+
+async def test_answered_audio_still_retires_quietly(fast_retire):
+    """Control: the service answered within the last 3.5 s of audio sent."""
+    async def script(ws, received):
+        try:
+            async for raw in ws:
+                await ws.send(json.dumps({"message_type": "partial_transcript", "text": ""}))
+        except websockets.ConnectionClosed:
+            pass
+
+    async with FakeServer(script) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        collect = asyncio.create_task(_collect(p))
+        await p.send(b"\x01\x00" * 16000 * 5, 0.0)
+        await asyncio.sleep(0.6)
+        assert p._conn.retired
+        await p.close()
+        assert await asyncio.wait_for(collect, 5) == []
+
+
+async def test_error_message_during_a_retire_does_not_end_finals(short_idle):
+    """An error already in flight when we hang up a quiet socket changes nothing."""
+    async with IdleServer(idle=0.4, farewell={"message_type": "error", "error": "bye"},
+                          code=1011) as srv:
+        p = ElevenLabsLive(SECRET, url=srv.url)
+        await p.start([])
+        collect = asyncio.create_task(_collect(p))
+        await p.send(b"\x01\x00" * 16000, 0.0)
+        await asyncio.sleep(0.2)
+        p._conn.retired = p._conn.idle_closed = True  # we started hanging up
+        await asyncio.sleep(0.6)  # the farewell error arrives meanwhile
+        await p.send(b"\x01\x00" * 16000, 30.0)
+        await p.close()
+        got = await asyncio.wait_for(collect, 5)
+    assert not any(isinstance(g, ProviderError) for g in got), got
+    assert [f.text for f in got] == ["conn1", "conn2"]
+
+
 async def test_busy_stream_close_is_still_a_failure(short_idle):
     """A socket that ends while audio is flowing is not an idle close."""
     async def script(ws, received):

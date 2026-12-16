@@ -8,8 +8,30 @@ VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
     "$ROOT/.claude-plugin/plugin.json" 2>/dev/null | head -1)"
 export EARS_PLUGIN_ROOT="$ROOT"
 
-if [ -x "$VENV/bin/python" ] && [ -n "$VERSION" ] \
-    && [ "$(cat "$VENV/.plugin-version" 2>/dev/null)" = "$VERSION" ]; then
+INSTALLED="$(cat "$VENV/.plugin-version" 2>/dev/null)"
+if [ -x "$VENV/bin/python" ] && [ -n "$VERSION" ] && [ "$INSTALLED" = "$VERSION" ]; then
+    exec "$VENV/bin/python" -P -m ears.cli "$@"
+fi
+
+# newer A.B.C than B? (numeric parts; anything else counts as 0)
+version_gt() {
+    local IFS=. i a b
+    local -a x=($1) y=($2)
+    for i in 0 1 2; do
+        a="${x[$i]//[!0-9]/}"; b="${y[$i]//[!0-9]/}"
+        a=$((10#${a:-0})); b=$((10#${b:-0}))
+        [ "$a" -gt "$b" ] && return 0
+        [ "$a" -lt "$b" ] && return 1
+    done
+    return 1
+}
+
+# A Claude Code window started before a plugin update still runs the older plugin's
+# copy of this script. Never put an older ears over a newer one in the shared venv:
+# run the newer one and say so.
+if [ -x "$VENV/bin/python" ] && [ -n "$VERSION" ] && [ -n "$INSTALLED" ] \
+    && version_gt "$INSTALLED" "$VERSION"; then
+    echo "ears: ears $INSTALLED is installed, but this Claude Code window runs the older plugin $VERSION. Restart Claude Code to use $INSTALLED (if you meant to go back to $VERSION, delete $VENV first)." >&2
     exec "$VENV/bin/python" -P -m ears.cli "$@"
 fi
 
